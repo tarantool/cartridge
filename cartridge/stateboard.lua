@@ -119,6 +119,10 @@ local function longpoll(timeout, after_ordinal)
 
     if after_ordinal == nil or after_ordinal < 0 then
         local ret = _G.get_leaders()
+        ret.revisions = {}
+        for _, leader in box.space.leader:pairs() do
+            ret.revisions[leader.replicaset_uuid] = leader.ordinal or 0
+        end
         ret.ordinal = latest_ordinal
         box.session.storage.ordinal = latest_ordinal
         return ret
@@ -130,10 +134,11 @@ local function longpoll(timeout, after_ordinal)
         -- respond immediately
     end
 
-    local ret = {ordinal = after_ordinal}
+    local ret = {ordinal = after_ordinal, revisions = {}}
     -- get everything > after_ordinal
     for _, v in box.space.leader_audit:pairs({after_ordinal}, {iterator = 'GT'}) do
-        ret[v.replicaset_uuid] = v.instance_uuid
+        ret[v.replicaset_uuid] = v.instance_uuid ~= nil and v.instance_uuid or nil
+        ret.revisions[v.replicaset_uuid] = v.ordinal
         ret.ordinal = v.ordinal
         box.session.storage.ordinal = v.ordinal
     end
