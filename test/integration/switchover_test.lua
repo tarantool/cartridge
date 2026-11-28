@@ -756,6 +756,58 @@ add('test_get_lsn_waits_for_activation', function(g)
     end)
 end)
 
+register_test(manual_quorum_groups, 'test_switch_from_keeper_with_unready_queue', function(g)
+    B2:exec(function()
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            promote()
+            local synchro = box.info.synchro
+            rawset(synchro.queue, 'term', 0)
+            rawset(box.info, 'synchro', synchro)
+        end)
+    end)
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        helpers.retrying({}, function()
+            t.assert(B2:eval([[return rawget(box.info, 'synchro') ~= nil]]))
+            t.assert_equals(g.session:get_vclockkeeper(uB).instance_uuid, uB2)
+            t.assert_equals(B2:eval(q_readonliness), true)
+        end)
+
+        -- A consistent nomination keeps B2 as keeper until B1 obtains its LSN.
+        t.assert(g.session:set_leaders({{uB, uB1}}))
+        helpers.retrying({}, function()
+            t.assert_equals(B1:eval(q_readonliness), false)
+            t.assert_equals(B2:eval(q_readonliness), true)
+            t.assert_equals(g.session:get_vclockkeeper(uB).instance_uuid, uB1)
+        end)
+    end)
+    B2:exec(function() rawset(box.info, 'synchro', nil) end)
+    t.assert(ok, err)
+end)
+
+register_test(manual_groups, 'test_retired_leader_keeps_queue_without_independent_quorum', function(g)
+    helpers.retrying({}, function() t.assert_equals(B1:eval(q_readonliness), false) end)
+    local quorum = B1:eval('return box.cfg.replication_synchro_quorum')
+    B1:eval('box.cfg({replication_synchro_quorum = 2})')
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, 'nobody'}}))
+        helpers.retrying({}, function()
+            t.assert_equals(B1:eval(q_leadership, {uB}), 'nobody')
+            t.assert_equals(B1:eval(q_readonliness), true)
+            t.assert_equals(B1:eval([[return box.info.election.state]]), 'leader')
+            t.assert_equals(B1:eval([[return box.info.synchro.queue.owner == box.info.id]]), true)
+        end)
+    end)
+
+    B1:eval('box.cfg({replication_synchro_quorum = ...})', {quorum})
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    t.assert(ok, err)
+end)
+
 register_test(manual_groups, 'test_activation_waits_for_synchro_queue', function(g)
     B2:exec(function()
         local promote = box.ctl.promote
