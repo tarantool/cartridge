@@ -127,6 +127,10 @@ ConfiguringRoles
 The state of role configuration. Instance enters this state while
 initial setup, after failover trigger(``failover.lua``) or after
 altering cluster-wide config(``twophase.lua``).
+During configuration, this state is retained until all role callbacks,
+including ``on_apply_config``, return. The argument passed to
+``on_apply_config`` describes the resulting state; the callback must not
+wait for the instance to enter that state.
 
 ..  image::  ./images/uml/ConfiguringRoles.svg
 
