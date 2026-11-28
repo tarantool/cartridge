@@ -555,6 +555,53 @@ function g.test_bootstrap_after_coordinator()
     t.assert_equals(peer:get_leaders(), {A = 'a1'})
 end
 
+function g.test_reconcile_expelled_instances()
+    local owner = create_client():get_session()
+    local peer = create_client():get_session()
+    t.assert(owner:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    local absent = t.assert(peer:get_appointment('A'))
+    local provisional = t.assert(peer:get_appointment('B'))
+    t.assert(peer:activate('B', 'b1', provisional, {10}))
+    t.assert(owner:set_leaders({{'C', 'c1'}, {'D', 'd1'}}, true))
+    t.assert(peer:activate('E', 'e1', peer:get_appointment('E'), {10}))
+
+    -- A was removed before its first write; B has only a provisional keeper.
+    -- C is still in topology and D belongs to an unrelated topology.
+    t.assert(owner:reconcile_appointments({C = true, E = true}, {a1 = true, b1 = true, c1 = true, e1 = true}))
+    for _, snapshot in ipairs({absent, t.assert(peer:get_appointment('A'))}) do
+        local ok, err = peer:activate('A', 'a1', snapshot, {20})
+        t.assert_equals(ok, nil)
+        t.assert_equals(err.err, 'Appointment changed')
+    end
+    t.assert_equals(peer:get_vclockkeeper('A'), nil)
+    t.assert_equals(peer:get_vclockkeeper('B'), nil)
+    t.assert_equals(peer:get_leaders(), {C = 'c1', D = 'd1'})
+    t.assert_equals(peer:get_vclockkeeper('D').instance_uuid, 'd1')
+    local appointment = t.assert(peer:get_appointment('C'))
+    t.assert_equals(appointment.expelled, true)
+    t.assert_equals(peer:get_appointment('E').expelled, true)
+    -- A consistent successor can still use the old keeper's clock.
+    t.assert(owner:set_leaders({{'C', 'c2'}}))
+    local successor = t.assert(peer:get_appointment('C'))
+    t.assert_equals(successor.expelled, nil)
+    t.assert_equals(successor.vclockkeeper.instance_uuid, 'c1')
+    t.assert(peer:activate('C', 'c2', successor, {20}))
+    local ok, err = peer:activate('C', 'c1', appointment, {20})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Appointment changed')
+
+    -- The same replicaset UUID may be reused with a new instance UUID.
+    t.assert(peer:activate('A', 'a2', peer:get_appointment('A'), {30}))
+    t.assert(owner:set_leaders({{'B', 'b2'}}, true))
+    local ok, err = owner:set_leaders({{'D', 'd2'}, {'A', 'a1'}}, true)
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Appointment changed')
+    t.assert_equals(peer:get_leaders(), {B = 'b2', C = 'c2', D = 'd1'})
+    local ok, err = peer:reconcile_appointments({}, {d1 = true})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'You are not holding the lock')
+end
+
 function g.test_longpoll_appointment_revision()
     local owner = create_client():get_session()
     local client = create_client()
