@@ -270,11 +270,13 @@ end
 -- @function apply_config
 -- @local
 -- @tparam table clusterwide_config
+-- @tparam ?boolean bootstrap_leader
+--   Allow a freshly bootstrapped leader to create a provisional keeper.
 -- @treturn[1] boolean true
 -- @treturn[2] nil
 -- @treturn[2] table Error description
-local function apply_config(clusterwide_config)
-    checks('ClusterwideConfig')
+local function apply_config(clusterwide_config, bootstrap_leader)
+    checks('ClusterwideConfig', '?boolean')
     assert(clusterwide_config.locked)
     assert(
         vars.state == 'BoxConfigured'
@@ -325,6 +327,7 @@ local function apply_config(clusterwide_config)
             enable_failover_suppressing = vars.enable_failover_suppressing,
             enable_synchro_mode = vars.enable_synchro_mode,
             disable_raft_on_small_clusters = vars.disable_raft_on_small_clusters,
+            bootstrap_leader = bootstrap_leader,
         }
     )
     if not ok then
@@ -453,6 +456,7 @@ local function boot_instance(clusterwide_config)
         replicaset_uuid = server.replicaset_uuid
     end
 
+    local bootstrap_leader = false
     -- There could be three options:
     if vars.state == 'ConfigLoaded' and next(snapshots) ~= nil then
         -- Instance is being recovered after restart
@@ -547,6 +551,7 @@ local function boot_instance(clusterwide_config)
             bootstrap_table = bootstrap_from:split(',')
             box_opts.replication = bootstrap_table
         elseif instance_uuid == leader_uuid then
+            bootstrap_leader = true
             box_opts.replication = nil
             box_opts.read_only = false
             -- leader should be bootstrapped with quorum = 0, otherwise
@@ -763,7 +768,7 @@ local function boot_instance(clusterwide_config)
 
             log.info("Orphan mode abandoned. Resuming configuration...")
             set_state('BoxConfigured')
-            apply_config(clusterwide_config)
+            apply_config(clusterwide_config, bootstrap_leader)
         end)
 
         return nil, BoxError:new(estr)
@@ -798,7 +803,7 @@ local function boot_instance(clusterwide_config)
                 end
             end
         end
-        return apply_config(clusterwide_config)
+        return apply_config(clusterwide_config, bootstrap_leader)
     end
 end
 

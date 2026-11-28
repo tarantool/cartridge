@@ -43,6 +43,26 @@ test_remotely('test_empty_state', function()
     t.assert_equals(failover.get_active_leaders(), {})
 end)
 
+test_remotely('test_activation_writability_contract', function()
+    local failover = require('cartridge.failover')
+    local vars = require('cartridge.vars').new('cartridge.failover')
+    vars.cache.is_rw = true
+    vars.cache.is_leader = true
+
+    vars.activations[1] = true
+    t.assert_equals(failover.is_rw(), false)
+    t.assert_equals(failover.is_leader(), false)
+
+    vars.activations[1] = nil
+    vars.activation_pending = true
+    t.assert_equals(failover.is_rw(), false)
+    t.assert_equals(failover.is_leader(), false)
+
+    vars.activation_pending = false
+    t.assert_equals(failover.is_rw(), true)
+    t.assert_equals(failover.is_leader(), true)
+end)
+
 test_remotely('test_unconfigured_state', function()
     local cartridge = require('cartridge')
     local failover = require('cartridge.failover')

@@ -45,12 +45,13 @@ local function get_lock_delay(session)
     return lock_delay
 end
 
-local function set_leaders(session, updates)
-    checks('stateboard_session', 'table')
+local function set_leaders(session, updates, force)
+    checks('stateboard_session', 'table', '?boolean')
     assert(session.connection ~= nil)
 
+    local fn = force and 'force_appoint_leaders' or 'set_leaders'
     local ok, err = errors.netbox_call(session.connection,
-        'set_leaders', {updates},
+        fn, {updates},
         {timeout = session.call_timeout}
     )
 
@@ -60,15 +61,12 @@ local function set_leaders(session, updates)
     return ok
 end
 
-local function delete_replicasets(session, replicasets)
-    checks('stateboard_session', 'table')
-    assert(session.connection ~= nil)
-
+local function reconcile_appointments(session, replicasets, expelled)
+    checks('stateboard_session', 'table', 'table')
     local ok, err = errors.netbox_call(session.connection,
-        'delete_replicasets', {replicasets},
+        'reconcile_appointments', {replicasets, expelled},
         {timeout = session.call_timeout}
     )
-
     if ok == nil then
         return nil, SessionError:new(err)
     end
@@ -105,48 +103,29 @@ local function get_coordinator(session)
     return coodinator
 end
 
-local function set_vclockkeeper(session, replicaset_uuid, instance_uuid, vclock)
-    checks('stateboard_session', 'string', 'string', '?table')
-    assert(session.connection ~= nil)
-
-    local keeper, err = errors.netbox_call(session.connection,
-        'get_vclockkeeper', {replicaset_uuid},
+local function get_appointment(session, replicaset_uuid)
+    checks('stateboard_session', 'string')
+    local appointment, err = errors.netbox_call(session.connection,
+        'get_appointment', {replicaset_uuid},
         {timeout = session.call_timeout}
     )
+
     if err ~= nil then
         return nil, SessionError:new(err)
     end
+    return appointment
+end
 
-    local ordinal = nil
-    if keeper == nil then
-        -- No keeper persisted
-        goto set_vclockkeeper
-    else
-        ordinal = keeper.ordinal
-    end
-
-    if keeper.instance_uuid == instance_uuid
-    and vclock == nil
-    then
-        -- No update needed
-        return true
-    end
-
-    ::set_vclockkeeper::
-    local ok, err = errors.netbox_call(session.connection,
-        'set_vclockkeeper', {
-            replicaset_uuid,
-            instance_uuid,
-            ordinal,
-            vclock,
-        },
-        {timeout = session.call_timeout}
-    )
+local function activate(session, replicaset_uuid, instance_uuid, appointment, vclock)
+    checks('stateboard_session', 'string', 'string', 'table', 'table')
+    local ok, err = errors.netbox_call(session.connection, 'activate', {
+        replicaset_uuid, instance_uuid,
+        appointment.revision or box.NULL, appointment.keeper_revision, vclock,
+    }, {timeout = session.call_timeout})
 
     if ok == nil then
         return nil, SessionError:new(err)
     end
-
     return true
 end
 
@@ -164,7 +143,6 @@ local function get_vclockkeeper(session, replicaset_uuid)
     if vclockkeeper ~= nil then
         vclockkeeper.ordinal = nil
     end
-
     return vclockkeeper
 end
 
@@ -204,10 +182,11 @@ local session_mt = {
         get_leaders = get_leaders,
         get_lock_delay = get_lock_delay,
         get_coordinator = get_coordinator,
-        set_vclockkeeper = set_vclockkeeper,
         get_vclockkeeper = get_vclockkeeper,
+        get_appointment = get_appointment,
+        activate = activate,
         drop = drop,
-        delete_replicasets = delete_replicasets,
+        reconcile_appointments = reconcile_appointments,
     },
 }
 
@@ -223,6 +202,7 @@ local function get_session(client)
         user = 'client',
         password = client.cfg.password,
         wait_connected = false,
+        fetch_schema = false,
     })
 
     local session = {
