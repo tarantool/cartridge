@@ -583,7 +583,7 @@ local function owns_appointment()
     if err ~= nil or appointment == nil then
         return nil
     end
-    if appointment.revision ~= vars.cache.appointment_revision
+    if appointment.expelled or appointment.revision ~= vars.cache.appointment_revision
     or (appointment.revision ~= nil and appointment.instance_uuid ~= vars.instance_uuid) then
         return false
     end
@@ -873,7 +873,8 @@ local function prepare_oneself(active_leaders, activation, err)
         return nil, SwitchoverError:new('Appointment changed')
     end
     local appointment = activation.appointment
-    if appointment.revision ~= nil and appointment.instance_uuid ~= vars.instance_uuid then
+    if appointment.expelled
+    or (appointment.revision ~= nil and appointment.instance_uuid ~= vars.instance_uuid) then
         vars.cache.bootstrap_allowed = nil
         reset_leadership_cache()
         set_read_only_for_activation(active_leaders)
@@ -901,7 +902,7 @@ local function prepare_oneself(active_leaders, activation, err)
     end
     if vclockkeeper ~= nil and vclockkeeper.instance_uuid ~= vars.instance_uuid then
         local srv = topology_cfg.servers[vclockkeeper.instance_uuid]
-        if srv == nil then
+        if srv == nil or topology.expelled(vclockkeeper.instance_uuid, srv) then
             return nil, SwitchoverError:new('Alien vclockkeeper %q', vclockkeeper.instance_uuid)
         end
         activation.uri = srv.uri

@@ -884,6 +884,61 @@ add('test_activation_rejects_delayed_reply', function(g)
     end)
 end)
 
+add('test_activation_rejects_expelled_appointment', function(g)
+    B2:exec(function()
+        local session = require('cartridge.vars').new('cartridge.failover').client:get_session()
+        local activate, get_appointment = session.activate, session.get_appointment
+        local restored = false
+        _G.test_failover.expel_checks = 0
+        session.activate = function(self, ...)
+            local ok, err = activate(self, ...)
+            if ok and not restored then
+                self.activate = activate
+                self.get_appointment = function(self, ...)
+                    local appointment, err = get_appointment(self, ...)
+                    if appointment ~= nil and not restored then
+                        appointment.expelled = true
+                        _G.test_failover.expel_checks = _G.test_failover.expel_checks + 1
+                    end
+                    return appointment, err
+                end
+            end
+            return ok, err
+        end
+        _G.test_failover.restore_activation = function()
+            restored = true
+            session.activate = activate
+            session.get_appointment = get_appointment
+            _G.test_failover.expel_checks = nil
+        end
+    end)
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        helpers.retrying({timeout = 15}, function()
+            -- The first read rejects completion, the second rejects a retry.
+            t.assert(B2:eval('return _G.test_failover.expel_checks >= 2'))
+        end)
+        t.assert_equals(B2:eval('return box.cfg.read_only'), true)
+        t.assert_equals(B2:eval(q_is_vclockkeeper), false)
+    end)
+    B2:exec(function()
+        _G.test_failover.restore_activation()
+        _G.test_failover.restore_activation = nil
+    end)
+    t.assert(ok, err)
+    helpers.retrying({timeout = 15}, function()
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+    g.client:drop_session()
+    g.session = g.client:get_session()
+    t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
 register_test(manual_groups, 'test_activation_rechecks_reappointed_leader', function(g)
     B2:exec(function()
         local session = require('cartridge.vars').new('cartridge.failover').client:get_session()

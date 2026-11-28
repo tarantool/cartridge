@@ -1108,6 +1108,16 @@ are still paused. Verify the appointments before starting the remaining
 replicas and resuming writes. Do not reuse an existing instance UUID with
 both its configuration and its data removed as a new bootstrap instance.
 
+The coordinator also persists the expelled instance UUIDs from topology and
+removes their obsolete replicaset records in the same provider operation.
+After that operation, an expelled instance cannot create a keeper or finish
+a pending activation, even if it never had a provider record. If expel occurs
+without a coordinator, this protection takes effect when a coordinator
+reconciles the topology. Reusing a replicaset UUID with a new instance UUID
+is supported; an existing deletion
+revision requires a new coordinator appointment. Retain the state provider
+backup to recover deletion history.
+
 Upgrade all Cartridge instances during the same maintenance window. Rolling
 upgrades between the old and new stateful failover protocols are unsupported.
 Do not change topology, switch state providers or promote leaders during the

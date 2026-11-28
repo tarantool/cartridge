@@ -49,6 +49,7 @@ local DECISION_REASONS = {
     CURRENT_LEADER_HEALTHY = 'current_leader_healthy',
     FIRST_APPOINTMENT = 'first_appointment',
     NEW_LEADER_SELECTED = 'new_leader_selected',
+    NO_ELECTABLE_INSTANCES = 'no_electable_instances',
     NO_HEALTHY_CANDIDATES = 'no_healthy_candidates',
 }
 
@@ -113,6 +114,7 @@ end
 --       * DECISION_REASONS.CURRENT_LEADER_HEALTHY
 --       * DECISION_REASONS.FIRST_APPOINTMENT
 --       * DECISION_REASONS.NEW_LEADER_SELECTED
+--       * DECISION_REASONS.NO_ELECTABLE_INSTANCES
 --       * DECISION_REASONS.NO_HEALTHY_CANDIDATES
 --   - info.checked (number): Number of candidates actually checked
 --
@@ -142,6 +144,12 @@ local function make_decision(ctx, replicaset_uuid)
     local candidates = topology.get_leaders_order(
         vars.topology_cfg, replicaset_uuid
     )
+    if candidates[1] == nil then
+        return nil, {
+            reason = DECISION_REASONS.NO_ELECTABLE_INSTANCES,
+            checked = CHECKED_NONE,
+        }
+    end
 
     if current_decision == nil then
         -- This is a case when new replicaset is created.
@@ -211,7 +219,8 @@ local function publish_decisions(session)
                 info.reason,
                 info.checked
             )
-        elseif info.reason ~= DECISION_REASONS.CURRENT_LEADER_HEALTHY then
+        elseif info.reason ~= DECISION_REASONS.CURRENT_LEADER_HEALTHY
+        and info.reason ~= DECISION_REASONS.NO_ELECTABLE_INSTANCES then
             log.warn(
                 'Replicaset %s%s: no appointment made (reason=%s, checked=%d)',
                 replicaset_uuid,
@@ -266,17 +275,23 @@ end
 local function reconcile_appointments(session)
     while true do
         local cfg = vars.topology_cfg
-        local replicasets, expelled = {}, {}
-        for replicaset_uuid in pairs(cfg.replicasets) do
-            replicasets[replicaset_uuid] = true
-        end
+        local replicasets, expelled, electable = {}, {}, {}
         for instance_uuid, server in pairs(cfg.servers) do
             if topology.expelled(instance_uuid, server) then
                 expelled[instance_uuid] = true
+            elseif topology.electable(instance_uuid, server) then
+                electable[server.replicaset_uuid] = true
             end
         end
-        if next(expelled) ~= nil then
-            local ok, err = session:reconcile_appointments(replicasets, expelled)
+        local leaderless = {}
+        for replicaset_uuid in pairs(cfg.replicasets) do
+            replicasets[replicaset_uuid] = true
+            if not electable[replicaset_uuid] then
+                leaderless[replicaset_uuid] = true
+            end
+        end
+        if next(expelled) ~= nil or next(leaderless) ~= nil then
+            local ok, err = session:reconcile_appointments(replicasets, expelled, leaderless)
             if ok == nil then
                 return nil, err
             end
@@ -290,7 +305,7 @@ local function reconcile_appointments(session)
         if cfg == vars.topology_cfg then
             if session.ctx ~= nil then
                 for replicaset_uuid in pairs(session.ctx.decisions) do
-                    if not replicasets[replicaset_uuid] then
+                    if not replicasets[replicaset_uuid] or leaderless[replicaset_uuid] then
                         session.ctx.decisions[replicaset_uuid] = nil
                     end
                 end

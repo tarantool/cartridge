@@ -61,10 +61,10 @@ local function set_leaders(session, updates, force)
     return ok
 end
 
-local function reconcile_appointments(session, replicasets, expelled)
-    checks('stateboard_session', 'table', 'table')
+local function reconcile_appointments(session, replicasets, expelled, leaderless)
+    checks('stateboard_session', 'table', 'table', '?table')
     local ok, err = errors.netbox_call(session.connection,
-        'reconcile_appointments', {replicasets, expelled},
+        'reconcile_appointments', {replicasets, expelled, leaderless},
         {timeout = session.call_timeout}
     )
     if ok == nil then

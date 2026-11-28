@@ -736,6 +736,50 @@ add('test_leader_promote', function(g)
     R1:start()
 end)
 
+add('test_all_instances_unelectable', function(g)
+    local instances = {storage_1_uuid, storage_2_uuid, storage_3_uuid}
+    local function set_electable(electable)
+        local fn = electable and 'set_electable_servers' or 'set_unelectable_servers'
+        t.assert(R1:eval([[
+            local fn, instances = ...
+            assert(require('cartridge.lua-api.topology')[fn](instances))
+            return true
+        ]], {fn, instances}))
+    end
+
+    helpers.retrying({}, function() t.assert_equals(S1:eval(q_readonliness), false) end)
+    local session = g.client:get_session()
+    local old = t.assert(session:get_appointment(storage_uuid))
+    set_electable(false)
+    local revision
+    local function assert_leaderless()
+        local appointment = t.assert(session:get_appointment(storage_uuid))
+        t.assert_equals(appointment.instance_uuid, nil)
+        t.assert_not_equals(appointment.revision, old.revision)
+        t.assert_equals(appointment.vclockkeeper.instance_uuid, storage_1_uuid)
+        t.assert_equals(appointment.keeper_revision, old.keeper_revision)
+        t.assert_equals(S1:eval(q_leadership), nil)
+        t.assert_equals(S1:eval(q_readonliness), true)
+        revision = revision or appointment.revision
+        t.assert_equals(appointment.revision, revision)
+    end
+
+    local ok, err = pcall(function()
+        helpers.retrying({}, assert_leaderless)
+        R1:restart()
+        helpers.retrying({}, function()
+            t.assert_equals(t.assert(session:get_coordinator()).uuid, router_1_uuid)
+            assert_leaderless()
+        end)
+    end)
+    set_electable(true)
+    t.assert(ok, err)
+    helpers.retrying({}, function()
+        t.assert_equals(S1:eval(q_leadership), storage_1_uuid)
+        t.assert_equals(S1:eval(q_readonliness), false)
+    end)
+end)
+
 add('test_leaderless', function(g)
     g.state_provider:stop()
     -- restart both router (which is a failover coordinator)

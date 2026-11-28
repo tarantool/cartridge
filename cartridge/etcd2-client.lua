@@ -200,6 +200,9 @@ local function set_leaders_impl(session, state, index, leaders, force)
             return nil, SessionError:new('Duplicate key in updates')
         end
         seen[replicaset_uuid] = true
+        if state.expelled and state.expelled[instance_uuid] then
+            return nil, SessionError:new('Appointment changed')
+        end
 
         local replicaset = state.replicasets[replicaset_uuid] or {}
         replicaset.instance_uuid = instance_uuid
@@ -221,12 +224,19 @@ local function set_leaders(session, updates, force)
     return update_state(session, set_leaders_impl, updates, force)
 end
 
-local function reconcile_appointments_impl(session, state, index, replicasets, expelled)
+local function reconcile_appointments_impl(session, state, index, replicasets, expelled, leaderless)
     local ok, err = check_state_owner(session, state)
     if ok == nil then
         return nil, err
     end
     local changed = false
+    state.expelled = state.expelled or {}
+    for instance_uuid in pairs(expelled) do
+        if not state.expelled[instance_uuid] then
+            state.expelled[instance_uuid] = true
+            changed = true
+        end
+    end
     for replicaset_uuid, replicaset in pairs(state.replicasets) do
         local keeper = replicaset.vclockkeeper
         if not replicasets[replicaset_uuid]
@@ -235,12 +245,21 @@ local function reconcile_appointments_impl(session, state, index, replicasets, e
             changed = true
         end
     end
+    for replicaset_uuid in pairs(leaderless) do
+        local replicaset = state.replicasets[replicaset_uuid] or {}
+        if replicaset.revision == nil or replicaset.instance_uuid ~= nil then
+            replicaset.instance_uuid = nil
+            replicaset.revision = index + 1
+            state.replicasets[replicaset_uuid] = replicaset
+            changed = true
+        end
+    end
     return changed and state or false
 end
 
-local function reconcile_appointments(session, replicasets, expelled)
-    checks('etcd2_session', 'table', 'table')
-    return update_state(session, reconcile_appointments_impl, replicasets, expelled)
+local function reconcile_appointments(session, replicasets, expelled, leaderless)
+    checks('etcd2_session', 'table', 'table', '?table')
+    return update_state(session, reconcile_appointments_impl, replicasets, expelled, leaderless or {})
 end
 
 local function collect_leaders(state)
@@ -300,8 +319,10 @@ local function get_appointment(session, replicaset_uuid)
 
     local replicaset = state.replicasets[replicaset_uuid] or {}
     local keeper = replicaset.vclockkeeper
+    local candidate = replicaset.instance_uuid or (keeper and keeper.instance_uuid)
     return {
         instance_uuid = replicaset.instance_uuid,
+        expelled = state.expelled and state.expelled[candidate] or nil,
         revision = replicaset.revision,
         vclockkeeper = keeper,
         keeper_revision = keeper and keeper.revision or 0,
@@ -348,6 +369,9 @@ local function activate_impl(session, state, index, replicaset_uuid, instance_uu
         end
     end
 
+    if state.expelled and state.expelled[instance_uuid] then
+        return nil, SessionError:new('Appointment changed')
+    end
     local replicaset = state.replicasets[replicaset_uuid] or {}
     if replicaset.revision ~= appointment.revision
     or (replicaset.revision ~= nil and replicaset.instance_uuid ~= instance_uuid) then
