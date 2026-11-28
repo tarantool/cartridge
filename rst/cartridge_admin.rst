@@ -1064,6 +1064,86 @@ stateful failover was enabled):
 
 |nbsp|
 
+.. _upgrade-stateful-failover:
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Upgrading stateful failover
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A consistent promotion records a new appointment and retains the existing
+vclockkeeper. The appointed instance waits for replication and then records
+its own vclock. The state provider accepts that write only for the appointment
+and vclockkeeper revisions used to start the switchover. Automatic failover
+and forced promotion record the appointment and reset the vclockkeeper in a
+single operation. If the target is already the vclockkeeper, its vclock is
+preserved. Expelling a replicaset removes its appointment and vclockkeeper
+together. The provider retains a deletion revision so that a late activation
+cannot recreate the keeper. Before opening for writes, the instance checks that its activation still
+belongs to the current appointment. In manual election mode it also waits
+until it owns the synchronous queue in the current term.
+
+Automatic failover and manual promotion with ``force_inconsistency`` can
+activate a new leader while the previous leader is still writable. A loss of
+membership alone provides no confirmation that the previous leader has stopped
+accepting writes. Cartridge fencing demotes a leader on loss of both access to
+the state provider quorum and connectivity to a replica. It can take effect
+after a replacement is appointed.
+
+If a state provider has no appointment for a new replicaset, its bootstrap
+leader can persist a provisional vclockkeeper without a coordinator. A
+running leader can restore its keeper using the existing local appointment;
+reapplying configuration must not replace that appointment with topology
+priority. On restart the bootstrap candidate can reuse its own provisional
+keeper, but a recovered replica cannot create a keeper in an empty provider
+merely because it is first in the topology.
+
+Loss of the state provider data requires administrative recovery. Pause
+application writes, stop the coordinators and restore the provider backup
+before enabling failover again. If no backup exists, stop all but the
+chosen instance in each replicaset. Put the chosen instances first in the
+failover priority before starting a coordinator, while application writes
+are still paused. Verify the appointments before starting the remaining
+replicas and resuming writes. Do not reuse an existing instance UUID with
+both its configuration and its data removed as a new bootstrap instance.
+
+Upgrade all Cartridge instances during the same maintenance window. Rolling
+upgrades between the old and new stateful failover protocols are unsupported.
+Do not change topology, switch state providers or promote leaders during the
+upgrade. Perform administrative topology changes and manual promotions one at
+a time, and stop an instance before expelling it.
+
+For maintenance that requires disabling failover, first pause application
+writes and switch manual election mode back to ``off`` using the supported
+migration helper. Verify that the static leaders match the intended writable
+instances before disabling stateful failover. Re-enable stateful failover after
+updating all instances and the state provider, and verify appointments before
+resuming writes. Disabling failover alone does not make a mixed-version
+deployment safe.
+
+#. Pause application writes and stop all Cartridge instances.
+#. Back up the state provider. For Stateboard, stop it, back up its data
+   directory and start the updated Stateboard with that directory. For etcd v2,
+   wait for ``<prefix>/lock`` to expire and back up the keys under the configured
+   prefix.
+#. Start the updated Cartridge instances. With etcd v2, the first coordinator
+   imports the old leader map and vclockkeeper keys into a single document at
+   ``<prefix>/leaders``. If the old leader map does not exist, bootstrap may
+   import the legacy keepers before the coordinator starts. The old keeper
+   keys are retained as migration input. After migration, read current state
+   from the document.
+#. Verify the coordinator, leaders and read-write instances, then resume
+   application writes.
+
+To roll back before resuming writes, stop the updated Cartridge instances and
+restore the provider backup before starting the old version.
+
+In etcd v2, the lock and the state document are separate keys. The coordinator
+checks the lock with a quorum read before updating the document. Taking control
+writes a new coordinator epoch into the document. A previous coordinator's
+outstanding write can succeed only before that epoch is installed. The complete
+etcd failover document must fit within the configured etcd request limits;
+consider Stateboard for large clusters.
+
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 Raft failover (beta)
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
