@@ -1078,7 +1078,9 @@ and forced promotion record the appointment and reset the vclockkeeper in a
 single operation. If the target is already the vclockkeeper, its vclock is
 preserved. Expelling a replicaset removes its appointment and vclockkeeper
 together. The provider retains a deletion revision so that a late activation
-cannot recreate the keeper. Before opening for writes, the instance checks that its activation still
+cannot recreate the keeper. Leader UUIDs alone are not sufficient to identify
+an appointment: an instance may be appointed again after an intervening leader.
+Before opening for writes, the instance checks that its activation still
 belongs to the current appointment. In manual election mode it also waits
 until it owns the synchronous queue in the current term.
 

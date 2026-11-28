@@ -244,11 +244,12 @@ local function reconcile_appointments(session, replicasets, expelled)
 end
 
 local function collect_leaders(state)
-    local leaders = {}
+    local leaders, revisions = {}, {}
     for replicaset_uuid, replicaset in pairs(state.replicasets) do
         leaders[replicaset_uuid] = replicaset.instance_uuid
+        revisions[replicaset_uuid] = replicaset.revision
     end
-    return leaders
+    return leaders, nil, revisions
 end
 
 local function get_leaders(session)

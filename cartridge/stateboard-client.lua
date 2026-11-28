@@ -240,7 +240,9 @@ local function longpoll(client, timeout)
         if ret ~= nil then
             session.longpoll_ordinal = ret.ordinal
             ret.ordinal = nil
-            return ret
+            local revisions = ret.revisions
+            ret.revisions = nil
+            return ret, nil, revisions
         end
 
         if fiber.clock() < deadline then

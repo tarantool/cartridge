@@ -325,6 +325,23 @@ local function add_with_manual_quorum(name, fn, quorum_fn)
     register_test(manual_quorum_groups, name, quorum_fn)
 end
 
+function g_etcd2.test_caches_appointment_without_leader()
+    B2:exec(function(replicaset_uuid)
+        local vars = require('cartridge.vars').new('cartridge.failover')
+        vars.cache.active_leaders[replicaset_uuid] = nil
+    end, {uA})
+
+    t.assert(g_etcd2.session:set_leaders({{uA}}))
+    local ok, err = pcall(helpers.retrying, {}, function()
+        t.assert_equals(B2:exec(function(replicaset_uuid)
+            local leader = require('cartridge.failover').get_active_leaders()[replicaset_uuid]
+            return leader and leader == nil
+        end, {uA}), true)
+    end)
+    t.assert(g_etcd2.session:set_leaders({{uA, uA1}}, true))
+    t.assert(ok, err)
+end
+
 add('test_2pc_forceful', function(g)
     -- Testing scenario:
     -- 1. Promote B1 as a leader
@@ -555,7 +572,9 @@ add('test_promotion_abortion', function(g)
         _r = box.cfg.replication
         box.cfg({replication = {}})
     ]])
-    B1:call('box.sequence.test:next')
+    helpers.retrying({}, function()
+        B1:call('box.sequence.test:next')
+    end)
 
     -- Promote B2
     t.assert(g.session:set_leaders({{uB, uB2}}))
@@ -631,7 +650,9 @@ add('test_promotion_late', function(g)
         _r = box.cfg.replication
         box.cfg({replication = {}})
     ]])
-    B1:call('box.sequence.test:next')
+    helpers.retrying({}, function()
+        B1:call('box.sequence.test:next')
+    end)
 
     -- Promote B2
     t.assert(g.session:set_leaders({{uB, uB2}}))
@@ -796,11 +817,11 @@ add('test_activation_rejects_delayed_reply', function(g)
         local reached, resume, watch = fiber.channel(2), fiber.channel(2), fiber.channel(1)
         local hold_watch, count = false, 0
         client.longpoll = function(self, ...)
-            local leaders, err = longpoll(self, ...)
+            local leaders, err, revisions = longpoll(self, ...)
             if hold_watch then
                 assert(watch:get(10), 'Watch was not resumed')
             end
-            return leaders, err
+            return leaders, err, revisions
         end
         session.activate = function(self, rs, instance, appointment, vclock)
             assert(box.cfg.read_only)
@@ -857,6 +878,67 @@ add('test_activation_rejects_delayed_reply', function(g)
         t.assert_equals(B2:eval(q_readonliness), false)
     end)
     t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
+register_test(manual_groups, 'test_activation_rechecks_reappointed_leader', function(g)
+    B2:exec(function()
+        local session = require('cartridge.vars').new('cartridge.failover').client:get_session()
+        local activate = session.activate
+        session.activate = function(self, rs, instance, appointment, vclock)
+            assert(box.cfg.read_only)
+            local ok, err = activate(self, rs, instance, appointment, vclock)
+            if ok then
+                _G.test_failover.activated_revision = appointment.revision
+            end
+            return ok, err
+        end
+
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            promote()
+            local synchro = box.info.synchro
+            rawset(synchro.queue, 'term', 0)
+            rawset(box.info, 'synchro', synchro)
+        end)
+        _G.test_failover.restore_activation = function()
+            session.activate = activate
+            rawset(box.ctl, 'promote', promote)
+            rawset(box.info, 'synchro', nil)
+            _G.test_failover.activated_revision = nil
+        end
+    end)
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        local first = t.assert(g.session:get_appointment(uB))
+        helpers.retrying({}, function()
+            t.assert(B2:eval([[return rawget(box.info, 'synchro') ~= nil]]))
+            t.assert_equals(B2:eval('return _G.test_failover.activated_revision'), first.revision)
+        end)
+
+        -- Reappoint the same UUID while the queue is pending. The leader map
+        -- is unchanged, but the activation belongs to an obsolete revision.
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        local second = t.assert(g.session:get_appointment(uB))
+        t.assert_not_equals(second.revision, first.revision)
+        B2:exec(function() rawset(box.info, 'synchro', nil) end)
+
+        helpers.retrying({}, function()
+            t.assert_equals(B2:eval(q_readonliness), false)
+            t.assert_equals(B2:eval('return _G.test_failover.activated_revision'), second.revision)
+        end)
+    end)
+    B2:exec(function()
+        _G.test_failover.restore_activation()
+        _G.test_failover.restore_activation = nil
+    end)
+    t.assert(ok, err)
+
     t.assert(g.session:set_leaders({{uB, uB1}}))
     helpers.retrying({}, function()
         t.assert_equals(B1:eval(q_readonliness), false)

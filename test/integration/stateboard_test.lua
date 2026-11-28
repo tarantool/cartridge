@@ -456,6 +456,33 @@ function g.test_concurrent_activation()
     t.assert_equals(c1:get_vclockkeeper('A').vclock, {winner.value})
 end
 
+function g.test_longpoll_appointment_revision()
+    local owner = create_client(g.stateboard):get_session()
+    local client = create_client(g.stateboard)
+    t.assert(owner:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    t.assert(owner:set_leaders({{'A', 'a1'}}, true))
+    local leaders, err, revisions = client:longpoll(0)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {A = 'a1'})
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+    local old_revision = revisions.A
+
+    t.assert(owner:set_leaders({{'A', 'a2'}}, true))
+    t.assert(owner:set_leaders({{'A', 'a1'}}))
+    -- Stateboard coalesces both intermediate appointments into one response.
+    local leaders, err, revisions = client:longpoll(0)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {A = 'a1'})
+    t.assert_not_equals(revisions.A, old_revision)
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+
+    t.assert(owner:reconcile_appointments({}, {a1 = true}))
+    local leaders, err, revisions = client:longpoll(0)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {})
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+end
+
 function g.test_vclockkeeper()
     local session = create_client(g.stateboard):get_session()
     t.assert_equals(session:get_leaders(), {})

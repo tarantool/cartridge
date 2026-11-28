@@ -301,8 +301,8 @@ end
 -- @local
 -- @tparam {[string]=string} replicaset_uuid to leader_uuid map
 -- @treturn boolean Whether leadership map has changed
-local function accept_appointments(appointments)
-    checks('table')
+local function accept_appointments(appointments, revisions)
+    checks('table', '?table')
     local topology_cfg = vars.clusterwide_config:get_readonly('topology')
     local replicasets = assert(topology_cfg.replicasets)
 
@@ -313,6 +313,12 @@ local function accept_appointments(appointments)
         active_leaders[replicaset_uuid] = leader_uuid
     end
 
+    for replicaset_uuid in pairs(revisions or {}) do
+        if appointments[replicaset_uuid] == nil then
+            active_leaders[replicaset_uuid] = box.NULL
+        end
+    end
+
     -- Remove replicasets that aren't listed in topology
     for replicaset_uuid, _ in pairs(active_leaders) do
         if replicasets[replicaset_uuid] == nil then
@@ -320,7 +326,19 @@ local function accept_appointments(appointments)
         end
     end
 
-    local changed = false
+    local revision = revisions and revisions[vars.replicaset_uuid]
+    if revision ~= nil then
+        vars.cache.bootstrap_allowed = nil
+    end
+    local reactivation = false
+    if revision ~= nil and revision ~= vars.cache.observed_revision then
+        vars.cache.observed_revision = revision
+        -- A -> B -> A may be coalesced into a single notification.
+        reactivation = vars.consistency_needed
+            and active_leaders[vars.replicaset_uuid] == vars.instance_uuid
+            and vars.cache.appointment_revision ~= revision
+    end
+    local changed = reactivation
 
     for replicaset_uuid, leader_uuid in pairs(active_leaders) do
         local current_leader = vars.cache.active_leaders[replicaset_uuid]
@@ -360,7 +378,7 @@ local function accept_appointments(appointments)
         if local_change then
             vars.cache.bootstrap_allowed = nil
         end
-        if local_change and (vars.consistency_needed or vars.promote_for_leader_required) then
+        if reactivation or (local_change and (vars.consistency_needed or vars.promote_for_leader_required)) then
             reset_leadership_cache()
             set_activation_pending(true)
         end
@@ -374,9 +392,11 @@ end
 -- Missing provider entries do not override an already known leader. On a
 -- cold start the topology candidate may look up its provisional keeper, but
 -- only a fresh bootstrap or a known writable leader may create one.
-local function apply_appointment_fallback(topology_cfg, appointments, bootstrap_leader, appointments_available)
+local function apply_appointment_fallback(
+    topology_cfg, appointments, revisions, bootstrap_leader, appointments_available
+)
     local replicaset_uuid = vars.replicaset_uuid
-    if appointments[replicaset_uuid] then
+    if appointments[replicaset_uuid] or (revisions and revisions[replicaset_uuid] ~= nil) then
         vars.cache.bootstrap_allowed = nil
         return
     end
@@ -1188,11 +1208,11 @@ local function failover_loop(args)
     while true do
         -- WARNING: implicit yield
         local result, err = FailoverError:pcall(function()
-            local appointments, err = args.get_appointments()
+            local appointments, err, revisions = args.get_appointments()
             if appointments == nil then
                 return nil, err
             end
-            return {appointments = appointments}
+            return {appointments = appointments, revisions = revisions}
         end)
         fiber.testcancel()
 
@@ -1221,10 +1241,10 @@ local function failover_loop(args)
         -- A provisional vclockkeeper can exist without an appointment.
         if vars.mode == 'stateful' then
             local topology_cfg = vars.clusterwide_config:get_readonly('topology')
-            apply_appointment_fallback(topology_cfg, result.appointments, false, true)
+            apply_appointment_fallback(topology_cfg, result.appointments, result.revisions, false, true)
         end
 
-        if accept_appointments(result.appointments) then
+        if accept_appointments(result.appointments, result.revisions) then
             local id = schedule_add()
             log.info(
                 'Failover triggered, reapply' ..
@@ -1338,10 +1358,11 @@ local function cfg(clusterwide_config, opts)
     if box.cfg.election_mode == 'manual' then
         validate_manual_election_mode_config(topology_cfg, failover_cfg)
     end
-    local first_appointments, bootstrap_allowed
+    local first_appointments, first_revisions, bootstrap_allowed
     if failover_cfg.mode ~= 'stateful' then
         vars.cache.bootstrap_allowed = nil
     end
+    vars.cache.observed_revision = nil
 
     -- disable raft if it was enabled
     if vars.mode == 'raft' and failover_cfg.mode ~= 'raft' then
@@ -1476,7 +1497,7 @@ local function cfg(clusterwide_config, opts)
         end
 
         -- WARNING: implicit yield
-        local appointments, err = _get_appointments_stateful_mode(vars.client, 0)
+        local appointments, err, revisions = _get_appointments_stateful_mode(vars.client, 0)
         if appointments == nil then
             log.warn('Failed to get first appointments: %s', err)
             vars.failover_err = FailoverError:new(
@@ -1485,11 +1506,12 @@ local function cfg(clusterwide_config, opts)
             first_appointments = {}
         else
             first_appointments = appointments
+            first_revisions = revisions
         end
 
         -- gh-2375: a new replicaset must bootstrap without a coordinator.
         bootstrap_allowed = apply_appointment_fallback(topology_cfg, first_appointments,
-            opts.bootstrap_leader, appointments ~= nil)
+            first_revisions, opts.bootstrap_leader, appointments ~= nil)
 
         vars.failover_fiber = fiber.new(failover_loop, {
             get_appointments = function()
@@ -1548,7 +1570,7 @@ local function cfg(clusterwide_config, opts)
     require("membership.options").SUSPECT_TIMEOUT_SECONDS =
         failover_cfg.failover_timeout
 
-    accept_appointments(first_appointments)
+    accept_appointments(first_appointments, first_revisions)
     if bootstrap_allowed and vars.cache.active_leaders[vars.replicaset_uuid] == vars.instance_uuid then
         vars.cache.bootstrap_allowed = true
     end

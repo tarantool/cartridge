@@ -104,14 +104,24 @@ local function before_each(g)
     h.retrying({timeout = 30}, function()
         t.assert_equals(h.list_cluster_issues(g.cluster.main_server), {})
     end)
-    h.retrying({}, function()
+    h.retrying({timeout = 20}, function()
         t.assert_equals(get_master(g.cluster, replicaset_uuid), {storage_1_uuid, storage_1_uuid})
 
-        g.cluster:server('storage-1'):exec(function()
+        -- A provisional keeper can be writable before the first appointment.
+        local appointment, err = g.client:get_session():get_appointment(replicaset_uuid)
+        t.assert(appointment, err)
+        t.assert_equals(appointment.instance_uuid, storage_1_uuid)
+        t.assert_not_equals(appointment.revision, nil)
+
+        g.cluster:server('storage-1'):exec(function(revision)
+            local vars = require('cartridge.vars').new('cartridge.failover')
+            assert(vars.cache.appointment_revision == revision, 'Appointment is not activated')
+            assert(require('cartridge.confapplier').get_state() == 'RolesConfigured')
+            assert(require('cartridge.failover').is_rw() and not box.info.ro, 'Leader is not writable')
             if box.space.test:len() > 0 then
                 box.space.test:truncate()
             end
-        end)
+        end, {appointment.revision})
     end)
 end
 

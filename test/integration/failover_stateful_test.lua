@@ -317,15 +317,21 @@ add('test_state_provider_restart', function(g)
     end)
 
     helpers.retrying({}, function()
+        -- A restored appointment is visible before the leader can write.
+        local appointment, err = g.client:get_session():get_appointment(storage_uuid)
+        t.assert(appointment, err)
+        t.assert_equals(appointment.instance_uuid, storage_1_uuid)
+        t.assert_covers(appointment.vclockkeeper, {instance_uuid = storage_1_uuid})
+
         t.assert_equals(R1:eval(q_leadership), storage_1_uuid)
         t.assert_equals(S1:eval(q_leadership), storage_1_uuid)
         t.assert_equals(S2:eval(q_leadership), storage_1_uuid)
         t.assert_equals(S3:eval(q_leadership), storage_1_uuid)
-    end)
 
-    t.assert_equals(S1:eval(q_readonliness), false)
-    t.assert_equals(S2:eval(q_readonliness), true)
-    t.assert_equals(S3:eval(q_readonliness), true)
+        t.assert_equals(S1:eval(q_readonliness), false)
+        t.assert_equals(S2:eval(q_readonliness), true)
+        t.assert_equals(S3:eval(q_readonliness), true)
+    end)
 end)
 
 add('test_coordinator_restart', function(g)
