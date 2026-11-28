@@ -7,6 +7,7 @@ local checks = require('checks')
 local vars = require('cartridge.vars').new('cartridge.roles.vshard-storage')
 local pool = require('cartridge.pool')
 local utils = require('cartridge.utils')
+local topology = require('cartridge.topology')
 local hotreload = require('cartridge.hotreload')
 local vshard_utils = require('cartridge.vshard-utils')
 
@@ -39,6 +40,18 @@ local function apply_config(conf, opts)
     vshard_cfg.collect_lua_garbage = nil
     vshard_cfg.listen = box.cfg.listen
     vshard_cfg.replication = box.cfg.replication
+
+    if topology.get_failover_params(conf.topology).mode == 'stateful' then
+        -- Stateful failover owns writability and waits for replication.
+        vshard_cfg.box_cfg_mode = 'manual'
+        local replicaset = vshard_cfg.sharding[vars.replicaset_uuid]
+        local replica = replicaset.replicas[vars.instance_uuid]
+        -- Tarantool can stay read-only briefly after promotion. Keep the
+        -- configured master while Tarantool enforces write access.
+        replica.master = replica.master
+            and opts.is_master
+            and not vshard_cfg.read_only
+    end
 
     if my_replicaset.all_rw and opts.is_master then
         table.insert(vars.issues, {
@@ -108,6 +121,7 @@ local function stop()
     -- but we can defuse it by setting fake empty config.
     -- See https://github.com/tarantool/vshard/issues/121
     vshard.storage.cfg({
+        box_cfg_mode = vars.vshard_cfg.box_cfg_mode,
         listen = box.cfg.listen,
         read_only = box.cfg.read_only,
         replication = box.cfg.replication,
