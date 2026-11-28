@@ -262,7 +262,14 @@ function g.test_vshard_storage_disable_on_failover()
         t.assert_equals(get(g.router, 2), {2, 2, 'i0002'})
     end
 
-    set_failover('disabled')
+    -- A successful request does not imply that every failover role has
+    -- finished reconfiguring. Wait for configuration to become writable.
+    helpers.retrying({timeout = 10}, function()
+        for _, server in ipairs(g.cluster.servers) do
+            t.assert_equals(get_state(server), 'RolesConfigured')
+        end
+        set_failover('disabled')
+    end)
 end
 
 g.test_disabled_on_first_apply = function ()
