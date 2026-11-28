@@ -696,6 +696,30 @@ local function synchro_demote()
     end
 end
 
+local function demote_on_leadership_loss()
+    if box.info.election.state == 'follower' then
+        return false
+    end
+
+    local topology_cfg = vars.clusterwide_config:get_readonly('topology')
+    local replicas = topology.get_leaders_order(
+        topology_cfg, vars.replicaset_uuid, nil,
+        {only_enabled = true, only_electable = false}
+    )
+    local remaining = #replicas
+    if utils.table_find(replicas, vars.instance_uuid) then
+        remaining = remaining - 1
+    end
+    if remaining < box.info.synchro.quorum then
+        return false
+    end
+
+    if is_synchro_queue_ready() then
+        synchro_demote()
+    end
+    return box.info.election.state ~= 'follower'
+end
+
 local function set_read_only_for_activation(active_leaders)
     set_activation_pending(true)
     if not box.cfg.read_only then
@@ -803,6 +827,9 @@ local function apply_writability(active_leaders)
     end
     if not appointed then
         fencing_cancel()
+        if manual and demote_on_leadership_loss() then
+            return nil, true
+        end
         if active_leaders ~= vars.cache.active_leaders then
             return nil, true
         end
@@ -1166,7 +1193,8 @@ function reconfigure_all(active_leaders)
         if active_leaders ~= vars.cache.active_leaders then
             return
         end
-    until not vars.failover_paused and not vars.failover_suppressed
+    until active_leaders[vars.replicaset_uuid] ~= vars.instance_uuid
+        or (not vars.failover_paused and not vars.failover_suppressed)
     retrying = retrying or pending
     goto start_over
 end

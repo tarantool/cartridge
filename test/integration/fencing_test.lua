@@ -1,4 +1,6 @@
+local fiber = require('fiber')
 local fio = require('fio')
+local uri = require('uri')
 local t = require('luatest')
 local helpers = require('test.helper')
 
@@ -9,6 +11,9 @@ local g_etcd2 = t.group('integration.fencing.etcd2')
 local g_stateboard = t.group('integration.fencing.stateboard')
 local g_manual_etcd2 = t.group('integration.fencing.manual_election.etcd2')
 local g_manual_stateboard = t.group('integration.fencing.manual_election.stateboard')
+local synchro_params = {{fencing = false}, {fencing = true}}
+local g_synchro_etcd2 = t.group('integration.fencing.synchro.etcd2', synchro_params)
+local g_synchro_stateboard = t.group('integration.fencing.synchro.stateboard', synchro_params)
 
 local manual_env = {
     TARANTOOL_ELECTION_MODE = 'manual',
@@ -20,12 +25,22 @@ local uB = helpers.uuid('b')
 local uA1 = helpers.uuid('a', 1, 1)
 local uB1 = helpers.uuid('b', 1, 1)
 local uB2 = helpers.uuid('b', 2, 2)
+local uB3 = helpers.uuid('b', 3, 3)
 local A1
 local B1
 local B2
+local B3
 
 local function setup_cluster(g, opts)
     opts = opts or {}
+
+    local servers = {
+        {alias = 'B1', instance_uuid = uB1},
+        {alias = 'B2', instance_uuid = uB2},
+    }
+    if opts.with_third_replica then
+        table.insert(servers, {alias = 'B3', instance_uuid = uB3})
+    end
 
     g.cluster = helpers.Cluster:new({
         datadir = g.datadir,
@@ -43,10 +58,7 @@ local function setup_cluster(g, opts)
         }, {
             uuid = uB,
             roles = {},
-            servers = {
-                {alias = 'B1', instance_uuid = uB1},
-                {alias = 'B2', instance_uuid = uB2},
-            },
+            servers = servers,
         }},
     })
 
@@ -54,6 +66,7 @@ local function setup_cluster(g, opts)
     A1 = g.cluster:server('A1')
     B1 = g.cluster:server('B1')
     B2 = g.cluster:server('B2')
+    B3 = opts.with_third_replica and g.cluster:server('B3') or nil
 
     g.cluster.main_server:call(
         'package.loaded.cartridge.failover_set_params',
@@ -105,9 +118,7 @@ local function setup_stateboard_group(g, opts)
         call_timeout = 1,
     })
 
-    setup_cluster(g, {
-        extra_env = opts.extra_env,
-    })
+    setup_cluster(g, opts)
 
     B1:call('box.schema.sequence.create', {'test'})
     B1:call('package.loaded.cartridge.failover_set_params', {{
@@ -143,15 +154,13 @@ local function setup_etcd2_group(g, opts)
     g.client = etcd2_client.new({
         prefix = opts.prefix,
         endpoints = {g.state_provider.client_url},
-        lock_delay = 5,
+        lock_delay = opts.lock_delay or 5,
         username = '',
         password = '',
         request_timeout = 1,
     })
 
-    setup_cluster(g, {
-        extra_env = opts.extra_env,
-    })
+    setup_cluster(g, opts)
 
     B1:call('box.schema.sequence.create', {'test'})
     t.assert(A1:call(
@@ -162,7 +171,7 @@ local function setup_etcd2_group(g, opts)
             etcd2_params = {
                 prefix = opts.prefix,
                 endpoints = {g.state_provider.client_url},
-                lock_delay = 5,
+                lock_delay = opts.lock_delay or 5,
             },
         }}
     ))
@@ -200,7 +209,31 @@ g_manual_etcd2.before_all(function()
     })
 end)
 
+g_synchro_stateboard.before_all(function(g)
+    setup_stateboard_group(g, {
+        extra_env = manual_env,
+        net_box_port = 14431,
+        require_manual_election = true,
+        with_third_replica = true,
+    })
+end)
+
+g_synchro_etcd2.before_all(function(g)
+    setup_etcd2_group(g, {
+        extra_env = manual_env,
+        lock_delay = 60,
+        peer_url = 'http://127.0.0.1:17031',
+        prefix = 'synchro_fencing_test',
+        require_manual_election = true,
+        uri = 'http://127.0.0.1:14031',
+        with_third_replica = true,
+    })
+end)
+
 local function after_all(g)
+    if g.client ~= nil then
+        g.client:drop_session()
+    end
     if g.cluster ~= nil then
         g.cluster:stop()
     end
@@ -222,6 +255,8 @@ g_etcd2.after_all(function() after_all(g_etcd2) end)
 g_stateboard.after_all(function() after_all(g_stateboard) end)
 g_manual_etcd2.after_all(function() after_all(g_manual_etcd2) end)
 g_manual_stateboard.after_all(function() after_all(g_manual_stateboard) end)
+g_synchro_etcd2.after_all(after_all)
+g_synchro_stateboard.after_all(after_all)
 
 local function before_each(g)
     g.session = g.client:get_session()
@@ -237,6 +272,8 @@ g_etcd2.before_each(function() before_each(g_etcd2) end)
 g_stateboard.before_each(function() before_each(g_stateboard) end)
 g_manual_etcd2.before_each(function() before_each(g_manual_etcd2) end)
 g_manual_stateboard.before_each(function() before_each(g_manual_stateboard) end)
+g_synchro_etcd2.before_each(before_each)
+g_synchro_stateboard.before_each(before_each)
 
 local function add(name, fn)
     g_stateboard[name] = fn
@@ -246,15 +283,15 @@ local function add(name, fn)
 end
 
 local q_readonliness = "return box.info.ro"
-local q_set_fencing_params = [[
-    local cartridge = require('cartridge')
-    local pause, timeout = ...
+local function set_fencing_params(pause, timeout)
+    helpers.retrying({}, function()
+        t.assert(A1:call('package.loaded.cartridge.failover_set_params', {{
+            fencing_timeout = timeout,
+            fencing_pause = pause,
+        }}))
+    end)
+end
 
-    cartridge.failover_set_params({
-        fencing_timeout = timeout,
-        fencing_pause = pause,
-    })
-]]
 local q_is_vclockkeeper = [[
     local failover = require('cartridge.failover')
     return failover.is_vclockkeeper()
@@ -271,8 +308,7 @@ add('test_basics', function(g)
         t.assert_equals(B1:eval(q_leadership, {uB}), uB1)
     end)
 
-    A1:eval(q_set_fencing_params, {0.1, 0.1})
-    B1:eval(q_set_fencing_params, {0.1, 0.1})
+    set_fencing_params(0.1, 0.1)
 
     -- State provider is unavailable
     g.state_provider:stop()
@@ -291,7 +327,7 @@ add('test_basics', function(g)
     B2:stop()
 
     -- Fencing is triggered, B1 goes read-only
-    helpers.retrying({}, function()
+    helpers.retrying({timeout = 10}, function()
         t.assert_equals(B1:eval(q_is_vclockkeeper), false)
         t.assert_equals(B1:eval(q_readonliness), true)
         t.assert_equals(B1:eval(q_leadership, {uB}), nil)
@@ -315,5 +351,134 @@ add('test_basics', function(g)
         t.assert_equals(B1:eval(q_readonliness), false)
         t.assert_equals(B1:eval(q_leadership, {uB}), uB1)
     end)
+    B2:start()
 end)
 
+
+local q_synchro_state = [[
+    local queue = box.info.synchro.queue
+    return {
+        election = box.info.election.state,
+        owner = queue.owner,
+        len = queue.len,
+        ro = box.info.ro,
+    }
+]]
+
+local function isolate_leader_from_fencing_checks()
+    B1:exec(function(peer_uuid)
+        local vars = require('cartridge.vars').new('cartridge.failover')
+        local membership = require('membership')
+        local client = vars.client
+        local peer = vars.clusterwide_config:get_readonly('topology').servers[peer_uuid]
+        local check_quorum = client.check_quorum
+        local get_member = membership.get_member
+        client.check_quorum = function() return false end
+        membership.get_member = function(address)
+            if address ~= peer.uri then
+                return get_member(address)
+            end
+        end
+        _G.test_failover.restore_fencing_checks = function()
+            client.check_quorum = check_quorum
+            membership.get_member = get_member
+        end
+    end, {uB2})
+end
+
+local function test_synchro_queue_handover(g)
+    local synchro_timeout = 5
+    set_fencing_params(0.1, 2)
+    B1:exec(function(uuid)
+        local topology_api = require('cartridge.lua-api.topology')
+        assert(topology_api.set_unelectable_servers({uuid}))
+    end, {uB3})
+
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+    B1:exec(function(timeout)
+        local space = box.schema.space.create('fencing_sync', {is_sync = true})
+        space:create_index('pk')
+        space:replace{1, 'committed'}
+        box.cfg({replication_synchro_timeout = timeout})
+    end, {synchro_timeout})
+
+    local replication = B1:eval('return box.cfg.replication')
+    local leader_port = uri.parse(B1.advertise_uri).service
+    local majority = {}
+    for _, address in ipairs(replication) do
+        if uri.parse(address).service ~= leader_port then
+            table.insert(majority, address)
+        end
+    end
+    B1:eval('box.cfg{replication = {}}')
+    B2:eval('box.cfg{replication = ...}', {majority})
+    B3:eval('box.cfg{replication = ...}', {majority})
+
+    B1:exec(function()
+        require('fiber').create(function()
+            pcall(box.space.fencing_sync.replace, box.space.fencing_sync, {2, 'pending'})
+        end)
+    end)
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_synchro_state).len, 1)
+    end)
+
+    local deadline = fiber.clock() + synchro_timeout
+    local old_id = B1:eval('return box.info.id')
+    local new_id = B2:eval('return box.info.id')
+    local function assert_frozen_queue()
+        local state = B1:eval(q_synchro_state)
+        t.assert_equals(state, {election = 'follower', owner = old_id, len = 1, ro = true})
+    end
+    if g.params.fencing then
+        isolate_leader_from_fencing_checks()
+        B1:exec(function()
+            local synchro = box.info.synchro
+            rawset(synchro.queue, 'term', 0)
+            rawset(box.info, 'synchro', synchro)
+        end)
+        t.assert(g.session:set_leaders({{uA, 'nobody'}}))
+        helpers.retrying({}, function()
+            t.assert_equals(B1:eval(q_leadership, {uB}), nil)
+        end)
+        B1:exec(function()
+            _G.__cartridge_failover_pause()
+            rawset(box.info, 'synchro', nil)
+        end)
+        helpers.retrying({}, assert_frozen_queue)
+        B1:exec(function() _G.__cartridge_failover_resume() end)
+    end
+
+    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB2}}, true))
+    helpers.retrying({}, assert_frozen_queue)
+    fiber.sleep(math.max(0, deadline - fiber.clock()) + 0.1)
+    assert_frozen_queue()
+
+    helpers.retrying({timeout = 20}, function()
+        t.assert_equals(B2:eval(q_readonliness), false)
+        t.assert_equals(B2:eval(q_synchro_state).owner, new_id)
+    end)
+    B2:eval([[box.space.fencing_sync:replace{3, 'new leader'}]])
+
+    if g.params.fencing then
+        B1:exec(function() _G.test_failover.restore_fencing_checks() end)
+    end
+    for _, server in ipairs({B1, B2, B3}) do
+        server:eval('box.cfg{replication = ...}', {replication})
+    end
+    helpers.retrying({timeout = 20}, function()
+        local state = B1:eval(q_synchro_state)
+        t.assert_equals(state.owner, new_id)
+        t.assert_equals(state.len, 0)
+        t.assert_equals(
+            B1:eval('return box.space.fencing_sync:select()'),
+            B2:eval('return box.space.fencing_sync:select()')
+        )
+    end)
+    g.cluster:wait_until_healthy()
+end
+
+g_synchro_etcd2.test_synchro_queue_handover = test_synchro_queue_handover
+g_synchro_stateboard.test_synchro_queue_handover = test_synchro_queue_handover
