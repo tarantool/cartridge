@@ -555,6 +555,34 @@ function g.test_bootstrap_after_coordinator()
     t.assert_equals(peer:get_leaders(), {A = 'a1'})
 end
 
+function g.test_longpoll_appointment_revision()
+    local owner = create_client():get_session()
+    local client = create_client()
+    t.assert(owner:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    t.assert(owner:set_leaders({{'A', 'a1'}}, true))
+    local leaders, err, revisions = client:longpoll(0)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {A = 'a1'})
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+    local old_revision = revisions.A
+
+    t.assert(owner:set_leaders({{'A', 'a2'}}, true))
+    t.assert(owner:set_leaders({{'A', 'a1'}}))
+    -- Simulate a reconnect / a watch whose intermediate event was missed.
+    client:drop_session()
+    local leaders, err, revisions = client:longpoll(0)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {A = 'a1'})
+    t.assert_not_equals(revisions.A, old_revision)
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+
+    t.assert(owner:reconcile_appointments({}, {a1 = true}))
+    local leaders, err, revisions = client:longpoll(2)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {})
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+end
+
 function g.test_vclockkeeper()
     local session = create_client():get_session()
     t.assert_equals(session:get_leaders(), {})
