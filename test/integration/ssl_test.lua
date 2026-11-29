@@ -116,9 +116,7 @@ g.before_all = function()
             }
         }
     })
-    local ok, err = pcall(g.cluster.start, g.cluster)
-    t.xfail_if(not ok, 'Flaky test')
-    t.assert(ok, err)
+    g.cluster:start()
 end
 
 g.after_all = function()
