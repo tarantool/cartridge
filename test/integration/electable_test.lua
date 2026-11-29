@@ -265,35 +265,38 @@ local function assert_manual_promoted_state(g, alias)
     end)
 end
 
+local function set_electable(server, uuid, electable)
+    helpers.retrying({}, function()
+        server:exec(function(uuid, electable)
+            local topology = require('cartridge.lua-api.topology')
+            local set = electable and topology.set_electable_servers
+                or topology.set_unelectable_servers
+            assert(set({uuid}))
+        end, {uuid, electable})
+    end)
+end
+
 add('test_set_electable', function(g)
-    g.cluster.main_server:exec(function(uuids)
-        local api_topology = require('cartridge.lua-api.topology')
-        api_topology.set_unelectable_servers(uuids)
-    end, {{storage1_3_uuid}})
+    local main = g.cluster.main_server
+    local replica = g.cluster:server('storage-1-replica-2')
 
-    local _, err = g.cluster.main_server:eval(q_promote, { { [storage1_uuid] = storage1_3_uuid } })
+    set_electable(main, storage1_3_uuid, false)
+    t.assert_not(replica:exec(is_electable))
 
+    local ok, err = main:eval(q_promote, {{[storage1_uuid] = storage1_3_uuid}})
+    t.assert_equals(ok, nil)
     t.assert_str_contains(err.err, "Cannot appoint non-electable instance")
+    t.assert_not(replica:exec(is_leader))
 
-    t.assert_not(g.cluster:server('storage-1-replica-2'):exec(is_leader))
+    set_electable(main, storage1_3_uuid, true)
+    t.assert(replica:exec(is_electable))
 
-    t.assert_not(g.cluster:server('storage-1-replica-2'):exec(is_electable))
-
-
-    g.cluster.main_server:exec(function(uuids)
-        local api_topology = require('cartridge.lua-api.topology')
-        api_topology.set_electable_servers(uuids)
-    end, {{storage1_3_uuid}})
-
-    t.assert(g.cluster:server('storage-1-replica-2'):exec(is_electable))
-
-    local ok, err = g.cluster.main_server:eval(q_promote, { { [storage1_uuid] = storage1_3_uuid } })
-
+    ok, err = main:eval(q_promote, {{[storage1_uuid] = storage1_3_uuid}})
     t.assert_equals(ok, true, err)
     t.assert_not(err)
 
     helpers.retrying({}, function()
-        t.assert(g.cluster:server('storage-1-replica-2'):exec(is_leader))
+        t.assert(replica:exec(is_leader))
     end)
 
     assert_manual_promoted_state(g, 'storage-1-replica-2')
