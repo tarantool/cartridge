@@ -107,6 +107,10 @@ end
 
 local function reconnect(connection_old)
     local server = connection_old._server
+    if server == nil or server.net_box ~= connection_old then
+        return
+    end
+
     log.debug(
         'Netbox %s (%s): connection lost',
         server.alias, server.advertise_uri
@@ -169,8 +173,10 @@ function Server:connect_net_box()
     end
 
     getmetatable(getmetatable(self)).connect_net_box(self)
-    self.net_box._server = self
-    self.net_box:on_disconnect(reconnect)
+    if self.net_box._server ~= self then
+        self.net_box._server = self
+        self.net_box:on_disconnect(reconnect)
+    end
     return self.net_box
 end
 
