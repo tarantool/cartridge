@@ -429,19 +429,14 @@ end)
 add('test_leader_in_operation_error', function(g)
     g.client:longpoll(0)
 
-    -- imitate OperationError
-    local ok, err = pcall(S1.exec, S1, function()
+    -- Wait for any failover reconfiguration before imitating OperationError.
+    S1:exec(function()
         local confapplier = require('cartridge.confapplier')
+        local state = confapplier.wish_state('RolesConfigured')
+        assert(state == 'RolesConfigured', state)
         confapplier.set_state('ConfiguringRoles')
-        local state = confapplier.wish_state('ConfiguringRoles')
-        assert(state == 'ConfiguringRoles', state)
         confapplier.set_state('OperationError')
-        local state = confapplier.wish_state('OperationError')
-        assert(state == 'OperationError', state)
     end)
-
-    t.xfail_if(not ok, 'Flaky test')
-    t.assert(ok, err)
 
     helpers.retrying({}, function()
         t.assert_covers(
