@@ -123,7 +123,16 @@ local function update_luatables(clusterwide_config)
         ::continue::
     end
 
+    local visited = {}
     local function _load(tbl)
+        -- A completed table is a shared alias, not a cycle.
+        if visited[tbl] == false then
+            return nil, LoadConfigError:new('Cyclic YAML references in config')
+        elseif visited[tbl] == true then
+            return tbl
+        end
+        visited[tbl] = false
+
         local err = nil
         for k, v in pairs(tbl) do
             if type(v) ~= 'table' then
@@ -147,6 +156,7 @@ local function update_luatables(clusterwide_config)
             end
             ::continue::
         end
+        visited[tbl] = true
         return tbl, err
     end
 
@@ -351,40 +361,57 @@ local function load_from_file(filename)
         )
     end
 
-    local _plaintext = {}
-    for section, content in pairs(data) do
-        if type(content) == 'string' then
-            _plaintext[section] = content
-        else
-            _plaintext[section .. '.yml'] = yaml.encode(content)
+    local files = {}
+    local visited = {}
+    local function _collect(tbl)
+        if visited[tbl] == false then
+            return nil, LoadConfigError:new('Cyclic YAML references in config')
+        elseif visited[tbl] == true then
+            return true
         end
-    end
+        visited[tbl] = false
 
-    local dirname = fio.dirname(filename)
-    local function _load(tbl)
         for _, v in pairs(tbl) do
             if type(v) ~= 'table' then
                 goto continue
             elseif v['__file'] == nil then
-                local ok, err = _load(v)
+                local ok, err = _collect(v)
                 if not ok then
                     return nil, err
                 end
                 goto continue
             end
 
-            _plaintext[v['__file']] = utils.file_read(
-                fio.pathjoin(dirname, v['__file'])
-            )
+            table.insert(files, v['__file'])
 
             ::continue::
         end
+        visited[tbl] = true
         return true
     end
 
-    local ok, err = _load(data)
+    -- Check cycles before encoding sections or reading included files.
+    local ok, err = _collect(data)
     if not ok then
         return nil, err
+    end
+
+    local _plaintext = {}
+    for section, content in pairs(data) do
+        if type(content) == 'string' then
+            _plaintext[section] = content
+        else
+            local raw, err = LoadConfigError:pcall(yaml.encode, content)
+            if err ~= nil then
+                return nil, err
+            end
+            _plaintext[section .. '.yml'] = raw
+        end
+    end
+
+    local dirname = fio.dirname(filename)
+    for _, path in ipairs(files) do
+        _plaintext[path] = utils.file_read(fio.pathjoin(dirname, path))
     end
 
     return new(_plaintext)

@@ -270,6 +270,14 @@ function g.test_validate()
             validate_config({{filename = 'test.yml', content = content}}),
             box.NULL
         )
+        t.assert_str_contains(
+            validate_config({{filename = 'test.yml', content = ','}}),
+            'Error parsing section "test.yml"'
+        )
+        t.assert_equals(validate_config({
+            {filename = 'test', content = 'value'},
+            {filename = 'test.yml', content = '{}'},
+        }), 'Ambiguous sections "test" and "test.yml"')
 
         -- ddl validation
         t.assert_equals(

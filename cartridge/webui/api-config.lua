@@ -194,7 +194,11 @@ local function upload_config_handler(req)
         elseif v == nil or type(v) == 'string' then
             clusterwide_config:set_plaintext(k, v)
         else
-            clusterwide_config:set_plaintext(k .. '.yml', yaml.encode(v))
+            local content, err = UploadConfigError:pcall(yaml.encode, v)
+            if err ~= nil then
+                return http_finalize_error(400, err)
+            end
+            clusterwide_config:set_plaintext(k .. '.yml', content)
         end
     end
 
@@ -298,7 +302,14 @@ local function validate_config(_, args)
     end
 
     local active_config = confapplier.get_active_config()
-    local draft_config = active_config:copy_and_patch(patch)
+    local draft_config, err = active_config:copy_and_patch(patch)
+    if err ~= nil then
+        return { error = err.err }
+    end
+    local _, err = draft_config:update_luatables()
+    if err ~= nil then
+        return { error = err.err }
+    end
     draft_config:lock()
 
     -- Check topology
