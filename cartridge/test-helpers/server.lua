@@ -118,35 +118,32 @@ local function reconnect(connection_old)
         elseif type(server.net_box_uri) == 'table' then
             fiber.name(string.format('reconnect/%s', server.net_box_uri.uri))
         end
-        local uri = server.net_box_uri
-
-        local connection_new = require('net.box').connect(
-            uri, server.net_box_credentials
-        )
-
-        if server.net_box ~= connection_old then
-            -- Someone has already assigned `self.net_box`
-            -- while this fiber was trying to establish a new one.
-            -- Don't interfere in this case.
-            return
+        local deadline = fiber.clock() + 5
+        local function should_reconnect()
+            return server.net_box == connection_old
+                and connection_old._server == server
+                and fiber.clock() < deadline
         end
 
-        if connection_new.error then
-            log.debug(
-                'Netbox %s (%s) reconnect failed: %s',
-                server.alias, server.advertise_uri, connection_new.error
-            )
-            return
-        else
-            log.debug(
-                'Netbox %s (%s) reconnected',
-                server.alias, server.advertise_uri
-            )
-        end
+        while should_reconnect() do
+            local opts = table.copy(server.net_box_credentials)
+            opts.wait_connected = math.max(0, math.min(deadline - fiber.clock(), 1))
+            local connection_new = require('net.box').connect(server.net_box_uri, opts)
 
-        connection_new:on_disconnect(reconnect)
-        server.net_box = connection_new
-        server.net_box._server = server
+            if should_reconnect() and connection_new:is_connected() then
+                log.debug(
+                    'Netbox %s (%s) reconnected',
+                    server.alias, server.advertise_uri
+                )
+                connection_new._server = server
+                connection_new:on_disconnect(reconnect)
+                server.net_box = connection_new
+                return
+            end
+
+            connection_new:close()
+            fiber.sleep(0.1)
+        end
     end)
 end
 
@@ -194,6 +191,7 @@ function Server:stop()
     if self.net_box then
         -- Don't try to reconnect anymore
         self.net_box:on_disconnect(nil, reconnect)
+        self.net_box._server = nil
     end
     getmetatable(getmetatable(self)).stop(self)
     luatest.helpers.retrying({}, function()

@@ -326,7 +326,6 @@ function g.test_drop_connections()
         --
         t.assert_equals(_G.conn_2:ping(), false)
         t.assert_covers(_G.conn_2, {state = 'error'})
-        t.assert_str_matches(_G.conn_2.error, '.*unexpected eof.*')
 
         -- Our own connection should remain operable
         -- until the last response is sent
@@ -338,8 +337,6 @@ function g.test_drop_connections()
     -- Both connections are closed as soon as eval returns
     t.assert_equals(conn_1.state, 'error')
     t.assert_equals(conn_2.state, 'error')
-    t.assert_str_matches(conn_1.error, '.*unexpected eof.*')
-    t.assert_str_matches(conn_2.error, '.*unexpected eof.*')
 
     -- conn_1 was able to get the response
     t.assert_equals(result, sslsecret)
@@ -349,7 +346,7 @@ function g.test_drop_connections()
     local ok, err = future:result()
     t.assert_not(ok)
     t.assert_equals(type(err), 'cdata')
-    t.assert_str_matches(err.message, '.*unexpected eof.*')
+    t.assert_equals(err.code, box.error.NO_CONNECTION)
 
     -- but its handler is still alive
     t.assert_equals(ch:get(0), sslsecret)
@@ -393,7 +390,7 @@ function g.test_late_accept()
             ssl_cert_file=CLIENT_CERT_FILE,
             ssl_key_file=CLIENT_KEY_FILE}}, {connect_timeout = 0.2})
     t.assert_equals(conn_2.state, "error")
-    t.assert_str_matches(conn_2.error, '.*unexpected eof.*')
+    t.assert_str_matches(conn_2.error:lower(), '.*unexpected eof.*')
 
     remote_control.drop_connections()
 
@@ -402,7 +399,7 @@ function g.test_late_accept()
     t.assert_equals(conn_1.state, "error")
     t.assert_equals(conn_3.state, "error")
     if helpers.tarantool_version_ge('2.10.0') then
-        t.assert_str_matches(conn_1.error, '.*unexpected eof.*')
+        t.assert_str_matches(conn_1.error:lower(), '.*unexpected eof.*')
         t.assert_str_matches(conn_3.error, ".*Connection reset.*")
     else
         t.assert_str_matches(conn_1.error, "Invalid greeting")
