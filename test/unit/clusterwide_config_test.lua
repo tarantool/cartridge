@@ -197,6 +197,140 @@ function g.test_oldstyle_err()
     })
 end
 
+-- Supply Lua graphs at the decoder boundary instead of cyclic YAML fixtures.
+local function with_decoded_config(data, test, encode_error)
+    local name = 'cartridge.clusterwide-config'
+    local original_module = package.loaded[name]
+    local original_read = utils.file_read
+    local stats = {encoded = 0, included = 0}
+    local filename = fio.pathjoin(g.tempdir, 'main.yml')
+    write_tree({['main.yml'] = 'decoded fixture', ['included.txt'] = 'included'})
+    package.loaded.yaml = {
+        new = function()
+            local serializer = yaml.new()
+            local decode, encode = serializer.decode, serializer.encode
+            serializer.decode = function(raw)
+                if raw == 'decoded fixture' then
+                    return data
+                end
+                return decode(raw)
+            end
+            serializer.encode = function(value)
+                stats.encoded = stats.encoded + 1
+                if encode_error ~= nil then
+                    error(encode_error, 0)
+                end
+                return encode(value)
+            end
+            return serializer
+        end,
+    }
+    utils.file_read = function(path)
+        if path ~= filename then
+            stats.included = stats.included + 1
+        end
+        return original_read(path)
+    end
+    package.loaded[name] = nil
+    local ok, err = pcall(function()
+        test(require(name), filename, stats)
+    end)
+    package.loaded[name] = original_module
+    package.loaded.yaml = yaml
+    utils.file_read = original_read
+    if not ok then
+        error(err, 0)
+    end
+end
+
+function g.test_cyclic_decoded_config()
+    for _, legacy in ipairs({false, true}) do
+        for _, indirect in ipairs({false, true}) do
+            local data = {include = {__file = 'included.txt'}}
+            data.child = indirect and {parent = data} or data
+            with_decoded_config(data, function(module, filename, stats)
+                local cfg, err
+                if legacy then
+                    cfg, err = module.load(filename)
+                else
+                    cfg, err = module.new({
+                        ['data.yml'] = 'decoded fixture', ['included.txt'] = 'included',
+                    })
+                end
+                t.assert_equals(cfg, nil)
+                t.assert_equals(err.class_name, 'LoadConfigError')
+                t.assert_str_contains(err.err, 'Cyclic YAML references')
+                t.assert_equals(stats.encoded, 0)
+                t.assert_equals(stats.included, 0)
+            end)
+        end
+    end
+end
+
+function g.test_shared_decoded_config()
+    for _, legacy in ipairs({false, true}) do
+        local shared = {answer = 42}
+        local data = {
+            first = shared, second = shared,
+            ['included.txt'] = 'inline',
+            include = {__file = 'included.txt', ignored = {__file = 'missing.txt'}},
+        }
+        with_decoded_config(data, function(module, filename, stats)
+            local cfg, err
+            if legacy then
+                cfg, err = module.load(filename)
+            else
+                cfg, err = module.new({
+                    ['data.yml'] = 'decoded fixture', ['included.txt'] = 'included',
+                })
+            end
+            t.assert_equals(err, nil)
+            local result = legacy and cfg:get_readonly() or cfg:get_readonly('data')
+            t.assert_equals(result.first, {answer = 42})
+            t.assert_equals(result.second, {answer = 42})
+            t.assert_equals(result.include, 'included')
+            t.assert_equals(stats.included, legacy and 1 or 0)
+        end)
+    end
+end
+
+function g.test_legacy_encode_error()
+    with_decoded_config({include = {__file = 'included.txt'}}, function(module, filename, stats)
+        local cfg, err = module.load(filename)
+        t.assert_equals(cfg, nil)
+        t.assert_covers(err, {
+            class_name = 'LoadConfigError',
+            err = 'Injected YAML serialization failure',
+        })
+        t.assert_equals(stats.encoded, 1)
+        t.assert_equals(stats.included, 0)
+    end, 'Injected YAML serialization failure')
+end
+
+function g.test_missing_include_does_not_use_inline_content()
+    with_decoded_config({
+        ['included.txt'] = 'inline', include = {__file = 'included.txt'},
+    }, function(module, filename)
+        fio.unlink(fio.pathjoin(g.tempdir, 'included.txt'))
+        local cfg, err = module.load(filename)
+        t.assert_equals(cfg, nil)
+        t.assert_equals(err.class_name, 'LoadConfigError')
+        t.assert_str_contains(err.err, 'inclusion "included.txt" not found')
+    end)
+end
+
+function g.test_include_leaf_ignores_other_fields()
+    local leaf = {__file = 'included.txt'}
+    leaf.ignored = leaf
+    with_decoded_config({include = leaf}, function(module)
+        local cfg, err = module.new({
+            ['data.yml'] = 'decoded fixture', ['included.txt'] = 'included',
+        })
+        t.assert_equals(err, nil)
+        t.assert_equals(cfg:get_readonly('data'), {include = 'included'})
+    end)
+end
+
 function g.test_preserving_plaintext()
     local cfg = ClusterwideConfig.new()
     local data = '{fizz: buzz} #important comment'

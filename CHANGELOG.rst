@@ -25,6 +25,8 @@ Added
 Fixed
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- Report cyclic YAML references when loading clusterwide configuration.
+
 - Fixed the ``replication_connect_quorum`` deprecation warning on
   Tarantool 2.11+ by explicitly setting ``bootstrap_strategy = 'legacy'``.
 
