@@ -526,6 +526,52 @@ local function synchro_demote()
     end
 end
 
+--- Give up the raft leadership along with the cartridge one.
+--
+-- In manual election mode read_only isn't enough: the instance stays a raft
+-- leader and rolls the pending synchro queue back as soon as
+-- replication_synchro_timeout expires. The new leader's PROMOTE then mentions
+-- already rolled back lsn-s and is rejected with ER_SPLIT_BRAIN. Demote
+-- freezes the queue until a PROMOTE with a quorum arrives.
+--
+-- Count enabled peers in the topology: an isolated instance cannot tell
+-- whether those peers can reach each other.
+--
+-- @function demote_in_manual_mode
+-- @local
+local function demote_in_manual_mode()
+    if box.cfg.election_mode ~= 'manual' then
+        return
+    end
+
+    local topology_cfg = vars.clusterwide_config:get_readonly('topology')
+    local servers = topology.get_leaders_order(
+        topology_cfg, vars.replicaset_uuid, nil,
+        {only_enabled = true, only_electable = false}
+    )
+    local other_replicas_count = #servers
+    if utils.table_find(servers, vars.instance_uuid) then
+        other_replicas_count = other_replicas_count - 1
+    end
+    local quorum = box.info.synchro ~= nil and box.info.synchro.quorum or nil
+    if quorum == nil or other_replicas_count < quorum then
+        return
+    end
+
+    return synchro_demote()
+end
+
+local function apply_synchro_leadership()
+    if vars.cache.is_leader then
+        local err = synchro_promote()
+        -- A fenced instance may be reappointed before the replicas return.
+        return err, box.cfg.election_mode == 'manual' and err ~= nil
+            and err.code == box.error.NO_ELECTION_QUORUM
+    end
+    local err = demote_in_manual_mode()
+    return err, err ~= nil
+end
+
 local function constitute_oneself(active_leaders, opts)
     checks('table', {
         timeout = 'number',
@@ -686,12 +732,13 @@ function reconfigure_all(active_leaders)
     end
 
     local apply_total_start = fiber.clock()
+    local retry_leadership
     local ok, err = FailoverError:pcall(function()
         vars.failover_trigger_cnt = vars.failover_trigger_cnt + 1
         box.cfg({
             read_only = not vars.cache.is_rw,
         })
-        err = synchro_promote()
+        err, retry_leadership = apply_synchro_leadership()
         if err ~= nil then
             error(err)
         end
@@ -735,6 +782,13 @@ function reconfigure_all(active_leaders)
         log.warn('Failover step failed after %.6f sec: %s', apply_total_elapsed, err)
     end
     confapplier.set_state('RolesConfigured')
+    -- A newer appointment supersedes this retry.
+    if retry_leadership and active_leaders == vars.cache.active_leaders then
+        fiber.self().storage.is_busy = false
+        fiber.sleep(vars.options.WAITLSN_TIMEOUT)
+        fiber.testcancel()
+        goto start_over
+    end
 end
 
 --- Lock failover if failover suppressing is on.
@@ -851,6 +905,23 @@ local function validate_manual_election_mode_config(topology_cfg, failover_cfg)
         log.error(
             'Stateful failover with election_mode="manual" should use election_fencing_mode="off"; got %s',
             tostring(box.cfg.election_fencing_mode)
+        )
+    end
+
+    -- Fencing must freeze the synchro queue before the pending tail is rolled
+    -- back, otherwise the new leader's PROMOTE is rejected with ER_SPLIT_BRAIN
+    if failover_cfg.fencing_enabled
+    and box.cfg.replication_synchro_timeout < math.huge
+    and failover_cfg.fencing_timeout + failover_cfg.fencing_pause
+        >= box.cfg.replication_synchro_timeout then
+        log.warn(
+            'Stateful failover with election_mode="manual" needs fencing to actuate' ..
+                ' before the synchro queue is rolled back: fencing_timeout (%s)' ..
+                ' + fencing_pause (%s) should be less than' ..
+                ' replication_synchro_timeout (%s)',
+            failover_cfg.fencing_timeout,
+            failover_cfg.fencing_pause,
+            box.cfg.replication_synchro_timeout
         )
     end
 end
@@ -1154,12 +1225,9 @@ local function cfg(clusterwide_config, opts)
     })
 
     vars.mode = failover_cfg.mode
-    err = synchro_promote()
-    if err ~= nil then
-        ApplyConfigError:new(
-            'Unable to promote: %q',
-            err
-        )
+    local _, retry_leadership = apply_synchro_leadership()
+    if retry_leadership and next(vars.schedule) == nil then
+        schedule_add()
     end
 
     local sync_spaces_list = sync_spaces.spaces_list_str()
