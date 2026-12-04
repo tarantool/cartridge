@@ -222,8 +222,11 @@ Manual election mode is supported only when all of the following are true:
    fencing (``failover.fencing_enabled``).
 
 Cartridge demotes a manual election leader when fencing actuates or the
-instance loses its appointment, if the remaining enabled replicas can form a
-synchronous quorum. Demotion freezes the pending synchronous queue until a
+instance loses its appointment, if the topology lists enough other enabled
+replicas to form a synchronous quorum. An isolated leader cannot tell whether
+those replicas can reach each other. If they are all down, it still demotes.
+Even if reappointed, it needs a quorum to become writable again.
+Demotion freezes the pending synchronous queue until a
 new leader takes it over. Setting ``read_only`` alone doesn't freeze the
 queue: its owner can still confirm or roll back pending transactions.
 

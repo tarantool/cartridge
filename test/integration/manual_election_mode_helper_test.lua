@@ -519,6 +519,24 @@ g.test_switch_to_manual_rolls_back_after_promote_error_and_retries = function()
     assert_cluster_is_manual()
 end
 
+g.test_rollback_preserves_local_change_before_switch = function()
+    g.leader:exec(function()
+        local switch = _G.__cartridge_failover_switch_to_manual_election_mode
+        rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', function()
+            rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', switch)
+            box.cfg{replication_synchro_timeout = 37}
+            return switch()
+        end)
+    end)
+    inject_promote_error(g.leader, 'force rollback')
+    local res = call_switch_to_manual(g.leader)
+    restore_promote(g.leader)
+    t.assert_equals(res.ok, nil)
+    t.assert_str_contains(res.err, 'force rollback')
+    assert_cluster_is_off()
+    t.assert_equals(g.leader:eval('return box.cfg.replication_synchro_timeout'), 37)
+end
+
 g.test_switch_to_manual_rolls_back_after_peer_switch_error = function()
     assert_cluster_is_off()
 

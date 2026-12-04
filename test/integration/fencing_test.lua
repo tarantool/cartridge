@@ -1,5 +1,4 @@
 local fio = require('fio')
-local fiber = require('fiber')
 local t = require('luatest')
 local helpers = require('test.helper')
 
@@ -415,11 +414,8 @@ add_synchro('test_fencing_freezes_synchro_queue', function(g)
     -- so the transaction stays pending in the synchro queue
     B2:stop()
     B3:stop()
-    B1:eval([[
-        require('fiber').create(function()
-            pcall(function() box.space.fencing_sync:replace{1, 'pending'} end)
-        end)
-    ]])
+    local pending = B1:eval("box.space.fencing_sync:replace{1, 'pending'}; return true",
+        {}, {is_async = true})
     helpers.retrying({}, function()
         t.assert_equals(B1:eval(q_synchro_state).queue_len, 1)
     end)
@@ -438,18 +434,72 @@ add_synchro('test_fencing_freezes_synchro_queue', function(g)
     t.assert_equals(state.queue_owner, state.id)
 
     -- The frozen queue outlives replication_synchro_timeout
-    fiber.sleep(5)
+    local timeout = B1:eval('return box.cfg.replication_synchro_timeout')
+    pending:wait_result(timeout)
+    t.assert_not(pending:is_ready())
     t.assert_equals(B1:eval(q_synchro_state).queue_len, 1)
 
-    -- Everything is back to normal
+    g.state_provider:start()
+    helpers.retrying({timeout = 30}, function()
+        t.assert_equals(B1:eval(q_leadership, {uB}), uB1)
+        t.assert_equals(B1:eval(q_readonliness), true)
+        t.assert(B1:grep_log('Failed to promote: Not enough peers connected', nil, {
+            filename = fio.pathjoin(g.datadir, 'B1.log'),
+        }))
+    end)
     B2:start()
     B3:start()
     B1:eval([[box.cfg{replication_synchro_timeout = math.huge}]])
-    g.state_provider:start()
 
     helpers.retrying({timeout = 30}, function()
         t.assert_equals(B1:eval(q_readonliness), false)
     end)
+    g.cluster:wait_until_healthy()
+    t.assert_equals(assert(pending:wait_result(5)), {true})
+end)
+
+add_synchro('test_reappointment_during_demote', function(g)
+    A1:eval(q_set_fencing_params, {0.1, 0.1})
+    B1:eval([[
+        local fiber = require('fiber')
+        local demote, promote = box.ctl.demote, box.ctl.promote
+        local gate = fiber.channel(1)
+        local calls = {}
+        rawset(_G, 'demote_calls', calls)
+        rawset(_G, 'demote_gate', gate)
+        box.ctl.demote = function()
+            table.insert(calls, 'demote')
+            if #calls == 1 then
+                error('transient demote error')
+            end
+            assert(gate:get(30))
+            demote()
+            table.insert(calls, 'demoted')
+            box.ctl.demote = demote
+        end
+        box.ctl.promote = function()
+            table.insert(calls, 'promote')
+            box.ctl.promote = promote
+            return promote()
+        end
+    ]])
+    B3:stop()
+    g.state_provider:stop()
+    helpers.retrying({timeout = 20}, function()
+        t.assert_equals(B1:eval(q_readonliness), true)
+        t.assert_equals(B1:eval('return demote_calls'), {'demote', 'demote'})
+    end)
+    g.state_provider:start()
+    helpers.retrying({timeout = 30}, function()
+        t.assert_equals(B1:eval(q_leadership, {uB}), uB1)
+    end)
+    B1:eval('demote_gate:put(true)')
+    helpers.retrying({timeout = 30}, function()
+        t.assert_equals(B1:eval('return demote_calls'), {'demote', 'demote', 'demoted', 'promote'})
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+    B1:eval("rawset(_G, 'demote_gate', nil); rawset(_G, 'demote_calls', nil)")
+    B3:start()
     g.cluster:wait_until_healthy()
 end)
 
@@ -477,22 +527,45 @@ local function test_isolated_leader_hands_over_synchro_queue(g, use_fencing)
     B1:eval([[assert(require('cartridge.lua-api.topology').set_unelectable_servers({...}))]], {uB3})
     A1:eval(q_set_fencing_params, {0.1, 0.1})
 
-    -- Break the replication, keeping every instance alive
     local replication = B1:eval('return box.cfg.replication')
     local majority = {replication[2], replication[3]}
-    B1:eval('box.cfg{replication = {}}')
-    B2:eval('box.cfg{replication = ...}', {majority})
+    local master_socket = fio.pathjoin(g.datadir, 'master.sock')
+    local proxy_socket = fio.pathjoin(g.datadir, 'replica.sock')
+    local listen = B1:eval('return box.cfg.listen')
+    B1:eval('box.cfg{listen = {...}, replication = {}}', {listen, master_socket})
+    local block_ack = false
+    local proxy = t.replica_proxy:new({
+        client_socket_path = proxy_socket,
+        server_socket_path = master_socket,
+        process_client = {func = function(conn, data)
+            if not block_ack then
+                conn:forward_to_server(data)
+            end
+        end},
+    })
+    t.assert(proxy:start())
     B3:eval('box.cfg{replication = ...}', {majority})
-
-    -- The isolated leader can't reach the quorum, the transaction is pending
-    B1:eval([[
-        require('fiber').create(function()
-            pcall(function() box.space.fencing_sync:replace{2, 'pending'} end)
-        end)
-    ]])
+    B2:eval([[
+        local majority, socket = ...
+        table.insert(majority, assert(require('cartridge.pool').format_uri(socket)))
+        box.cfg{replication = majority}
+    ]], {majority, proxy_socket})
+    local b1_id = B1:eval('return box.info.id')
     helpers.retrying({}, function()
+        t.assert_equals(B2:eval('return box.info.replication[...].upstream.status', {b1_id}), 'follow')
+    end)
+
+    -- Deliver the row to B2 without letting its ACK reach B1.
+    block_ack = true
+    local pending = B1:eval("box.space.fencing_sync:replace{2, 'pending'}; return true",
+        {}, {is_async = true})
+    helpers.retrying({}, function()
+        t.assert_equals(B2:eval(q_synchro_state).queue_len, 1)
         t.assert_equals(B1:eval(q_synchro_state).queue_len, 1)
     end)
+    B2:eval('box.cfg{replication = ...}', {majority})
+    proxy:stop()
+    B1:eval('box.cfg{listen = ...}', {listen})
 
     if use_fencing then
         B1:eval([[
@@ -515,7 +588,7 @@ local function test_isolated_leader_hands_over_synchro_queue(g, use_fencing)
         ]], {uB2})
         helpers.retrying({}, function()
             t.assert_equals(B1:eval(q_leadership, {uB}), nil)
-            t.assert_equals(B1:eval(q_synchro_state).election_state, 'follower')
+            t.assert_equals(B1:eval(q_readonliness), true)
         end)
     end
 
@@ -527,14 +600,6 @@ local function test_isolated_leader_hands_over_synchro_queue(g, use_fencing)
         t.assert_equals(B1:eval(q_readonliness), true)
     end)
 
-    -- B1 gave up the raft leadership and froze the queue
-    local isolated = B1:eval(q_synchro_state)
-    t.assert_equals(isolated.election_state, 'follower')
-    t.assert_equals(isolated.ro_reason, 'election')
-    t.assert_equals(isolated.queue_owner, isolated.id)
-    fiber.sleep(5)
-    t.assert_equals(B1:eval(q_synchro_state).queue_len, 1)
-
     -- The new leader takes over within its own majority
     helpers.retrying({timeout = 30}, function()
         t.assert_equals(B2:eval(q_readonliness), false)
@@ -545,20 +610,30 @@ local function test_isolated_leader_hands_over_synchro_queue(g, use_fencing)
         B1:eval('restore_fencing_connections(); restore_fencing_connections = nil')
     end
 
+    -- Keep B1 isolated past its rollback deadline before it sees B2's PROMOTE.
+    local timeout = B1:eval('return box.cfg.replication_synchro_timeout')
+    pending:wait_result(timeout)
+
     -- The replication is back
     B1:eval('box.cfg{replication = ...}', {replication})
     B2:eval('box.cfg{replication = ...}', {replication})
     B3:eval('box.cfg{replication = ...}', {replication})
 
     helpers.retrying({timeout = 30}, function()
+        local b2_id = B2:eval(q_synchro_state).id
+        local upstream = B1:eval('return box.info.replication[...].upstream', {b2_id})
+        t.assert_equals(upstream.status, 'follow', upstream.message)
         local state = B1:eval(q_synchro_state)
-        t.assert_equals(state.queue_owner, B2:eval(q_synchro_state).id)
+        t.assert_equals(state.queue_owner, b2_id)
         t.assert_equals(state.queue_len, 0)
         t.assert_equals(
             B1:eval([[return box.space.fencing_sync:select()]]),
             B2:eval([[return box.space.fencing_sync:select()]])
         )
     end)
+
+    t.assert_equals(assert(pending:wait_result(5)), {true})
+    t.assert_equals(B2:eval('return box.space.fencing_sync:get{2}:totable()'), {2, 'pending'})
 
     B2:eval([[assert(require('cartridge.lua-api.topology').set_electable_servers({...}))]], {uB3})
 

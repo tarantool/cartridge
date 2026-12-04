@@ -283,11 +283,6 @@ local function switch_to_manual_election_mode()
         return nil, err
     end
 
-    local local_state = {
-        election_mode = box.cfg.election_mode,
-        election_fencing_mode = box.cfg.election_fencing_mode,
-        synchro_timeout = box.cfg.replication_synchro_timeout,
-    }
     local peer_states = {}
     for _, server in ipairs(servers_to_switch) do
         if server.uuid ~= vars.instance_uuid then
@@ -481,9 +476,9 @@ local function switch_to_manual_election_mode()
 
     table.insert(changed_servers, {
         uuid = vars.instance_uuid,
-        prev_election_mode = local_state.election_mode,
-        prev_election_fencing_mode = local_state.election_fencing_mode,
-        prev_synchro_timeout = local_state.synchro_timeout,
+        prev_election_mode = res.prev_election_mode,
+        prev_election_fencing_mode = res.prev_election_fencing_mode,
+        prev_synchro_timeout = res.prev_synchro_timeout,
     })
 
     if box.cfg.election_mode ~= 'manual'
