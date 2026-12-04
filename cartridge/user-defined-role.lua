@@ -51,9 +51,10 @@
 -- @param table conf Clusterwide configuration
 
 --- Do additional job after the roles configuration applying.
+-- The resulting state is published after this callback returns.
 -- @function on_apply_config
 -- @param table conf Clusterwide configuration
--- @param string state Current instance state.
+-- @param string state Resulting instance state.
 
 --- Announce issues to be shown in the Cartridge WebUI.
 --

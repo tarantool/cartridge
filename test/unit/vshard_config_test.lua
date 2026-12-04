@@ -351,4 +351,55 @@ vshard_groups:
 
 end)
 
+function g.test_storage_respects_local_writability()
+    g.server:exec(function()
+        local workdir = os.getenv('TARANTOOL_WORKDIR')
+        box.cfg({memtx_dir = workdir, wal_dir = workdir, wal_mode = 'none'})
+        local role = require('cartridge.roles.vshard-storage')
+        local vars = require('cartridge.vars').new('cartridge.roles.vshard-storage')
+        local vshard_utils = require('cartridge.vshard-utils')
+        local storage = require('vshard').storage
+        local rs, id = box.info.cluster.uuid, box.info.uuid
+        vars.replicaset_uuid = rs
+        vars.instance_uuid = id
+        local conf = {topology = {
+            replicasets = {[rs] = {}},
+            failover = {mode = 'stateful', state_provider = 'tarantool'},
+        }}
+        local config, desired_rw
+        vshard_utils.get_vshard_config = function()
+            return {
+                read_only = not desired_rw,
+                sharding = {[rs] = {replicas = {[id] = {master = true}}}},
+            }
+        end
+        storage.cfg = function(cfg) config = cfg end
+        for _, case in ipairs({
+            {ro = true, master = true, rw = true, expected = false},
+            {ro = false, master = false, rw = true, expected = false},
+            {ro = false, master = true, rw = false, expected = false},
+            {ro = false, master = true, rw = true, expected = true},
+        }) do
+            box.cfg({read_only = case.ro})
+            desired_rw = case.rw
+            vars.vshard_cfg = nil
+            role.apply_config(conf, {is_master = case.master})
+            assert(config.box_cfg_mode == 'manual')
+            assert(config.sharding[rs].replicas[id].master == case.expected)
+            assert(box.cfg.read_only == case.ro)
+        end
+        for _, failover in ipairs({
+            {mode = 'disabled'}, {mode = 'eventual'}, {mode = 'raft'},
+            {mode = 'stateful'}, -- Legacy stateful config without a provider.
+            box.NULL, false, true, {enabled = false}, {enabled = true},
+        }) do
+            conf.topology.failover = failover
+            vars.vshard_cfg = nil
+            role.apply_config(conf, {is_master = true})
+            assert(config.box_cfg_mode == nil)
+            assert(config.sharding[rs].replicas[id].master)
+        end
+    end)
+end
+
 return M

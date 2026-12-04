@@ -3,6 +3,7 @@
 require('strict').on()
 _G.is_initialized = function() return false end
 _G.__TEST = true
+_G.test_failover = {}
 local log = require('log')
 local errors = require('errors')
 local cartridge = require('cartridge')
@@ -195,6 +196,30 @@ local rebalancer_mode = os.getenv('TARANTOOL_REBALANCER_MODE')
 local disable_errstack = nil
 if os.getenv('TARANTOOL_DISABLE_ERRSTACK') then
     disable_errstack = true
+end
+
+-- Detect even a transient RO -> RW transition inside vshard configuration.
+if os.getenv('TEST_VSHARD_RO_GUARD') then
+    local storage = require('vshard').storage
+    local cfg = storage.cfg
+    _G.test_failover.vshard_cfg_calls = 0
+    _G.test_failover.vshard_opened_rw = false
+    storage.cfg = function(...)
+        _G.test_failover.vshard_cfg_calls = _G.test_failover.vshard_cfg_calls + 1
+        local mt = getmetatable(box.cfg)
+        local call = mt.__call
+        mt.__call = function(self, opts)
+            if box.cfg.read_only and opts.read_only == false then
+                _G.test_failover.vshard_opened_rw = true
+            end
+            return call(self, opts)
+        end
+        local ok, err = pcall(cfg, ...)
+        mt.__call = call
+        if not ok then
+            error(err, 0)
+        end
+    end
 end
 
 local ok, err = errors.pcall('CartridgeCfgError', cartridge.cfg, {

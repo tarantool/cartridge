@@ -107,6 +107,10 @@ end
 
 local function reconnect(connection_old)
     local server = connection_old._server
+    if server == nil or server.net_box ~= connection_old then
+        return
+    end
+
     log.debug(
         'Netbox %s (%s): connection lost',
         server.alias, server.advertise_uri
@@ -118,35 +122,40 @@ local function reconnect(connection_old)
         elseif type(server.net_box_uri) == 'table' then
             fiber.name(string.format('reconnect/%s', server.net_box_uri.uri))
         end
-        local uri = server.net_box_uri
+        local ok, err = pcall(luatest.helpers.retrying, {}, function()
+            if server.net_box ~= connection_old or connection_old._server == nil then
+                return
+            end
 
-        local connection_new = require('net.box').connect(
-            uri, server.net_box_credentials
-        )
+            -- The listener can be unavailable during bootstrap or role setup.
+            local opts = table.copy(server.net_box_credentials)
+            opts.wait_connected = 1
+            local connection_new = require('net.box').connect(server.net_box_uri, opts)
 
-        if server.net_box ~= connection_old then
-            -- Someone has already assigned `self.net_box`
-            -- while this fiber was trying to establish a new one.
-            -- Don't interfere in this case.
-            return
-        end
+            if server.net_box ~= connection_old or connection_old._server == nil then
+                connection_new:close()
+                return
+            end
+            if not connection_new:is_connected() then
+                local err = connection_new.error or 'Connection timed out'
+                connection_new:close()
+                error(err, 0)
+            end
 
-        if connection_new.error then
-            log.debug(
-                'Netbox %s (%s) reconnect failed: %s',
-                server.alias, server.advertise_uri, connection_new.error
-            )
-            return
-        else
+            connection_new._server = server
+            connection_new:on_disconnect(reconnect)
+            server.net_box = connection_new
             log.debug(
                 'Netbox %s (%s) reconnected',
                 server.alias, server.advertise_uri
             )
+        end)
+        if not ok then
+            log.debug(
+                'Netbox %s (%s) reconnect failed: %s',
+                server.alias, server.advertise_uri, tostring(err)
+            )
         end
-
-        connection_new:on_disconnect(reconnect)
-        server.net_box = connection_new
-        server.net_box._server = server
     end)
 end
 
@@ -172,8 +181,10 @@ function Server:connect_net_box()
     end
 
     getmetatable(getmetatable(self)).connect_net_box(self)
-    self.net_box._server = self
-    self.net_box:on_disconnect(reconnect)
+    if self.net_box._server ~= self then
+        self.net_box._server = self
+        self.net_box:on_disconnect(reconnect)
+    end
     return self.net_box
 end
 
@@ -194,6 +205,7 @@ function Server:stop()
     if self.net_box then
         -- Don't try to reconnect anymore
         self.net_box:on_disconnect(nil, reconnect)
+        self.net_box._server = nil
     end
     getmetatable(getmetatable(self)).stop(self)
     luatest.helpers.retrying({}, function()

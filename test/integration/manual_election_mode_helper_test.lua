@@ -354,6 +354,19 @@ end)
 
 g.before_each(function()
     start_cluster()
+    helpers.retrying({timeout = 20}, function()
+        -- The provisional keeper can be writable before the first appointment.
+        local appointment = g.cluster.stateboard:call('get_appointment', {replicaset_uuid})
+        t.assert_equals(appointment.instance_uuid, storage_1_uuid)
+        t.assert_not_equals(appointment.revision, nil)
+
+        g.leader:exec(function(revision)
+            local vars = require('cartridge.vars').new('cartridge.failover')
+            assert(vars.cache.appointment_revision == revision, 'Appointment is not activated')
+            assert(require('cartridge.confapplier').get_state() == 'RolesConfigured')
+            assert(require('cartridge.failover').is_rw() and not box.info.ro, 'Leader is not writable')
+        end, {appointment.revision})
+    end)
 end)
 
 g.after_each(function()
