@@ -16,23 +16,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tarantool: ["1.10"]
-        cartridge: ["1.2.0", "2.3.0", "2.4.0", "2.5.1", "2.6.0"]
+        tarantool: ["2.11"]
+        cartridge: ["2.18.1"]
         downgrade: [null]
         include:
-          - tarantool: "1.10"
+          - tarantool: "2.11"
             cartridge: "2.10.0"
             downgrade: true
-          - tarantool: "1.10"
+          - tarantool: "2.11"
             cartridge: "2.11.0"
             downgrade: true
-          - tarantool: "1.10"
+          - tarantool: "2.11"
             cartridge: "2.12.4"
             downgrade: true
-          - tarantool: "1.10"
+          - tarantool: "2.11"
             cartridge: "2.13.0"
             downgrade: true
-          - tarantool: "1.10"
+          - tarantool: "2.11"
             cartridge: "2.14.0"
             downgrade: true
           - tarantool: "2.11"

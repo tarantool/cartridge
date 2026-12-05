@@ -46,7 +46,7 @@ jobs:
       # Setup tarantool
       - uses: tarantool/setup-tarantool@v3
         with:
-          tarantool-version: '1.10'
+          tarantool-version: '2.11'
 
       - name: Setup tt
         run: |
@@ -97,7 +97,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tarantool: ['1.10', '2.10', '2.11']
+        tarantool: ['2.11']
         etcd: ['v2.3.8']
         metrics: ['']
         include:
@@ -204,8 +204,8 @@ jobs:
     strategy:
       matrix:
         sdk-version: [
-          "gc64-2.11.8-0-r706",
-          "nogc64-2.11.8-0-r706",
+          "gc64-2.11.11-0-r713",
+          "nogc64-2.11.11-0-r713",
           ]
         etcd: ['v2.3.8', 'v3.5.0']
       fail-fast: false

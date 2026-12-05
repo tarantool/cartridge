@@ -10,7 +10,7 @@ dependencies = {
     'http == 1.9.1-1',
     'checks == 3.4.1-1',
     'errors == 2.2.1-1',
-    'vshard == 0.1.42-1',
+    'vshard == 1.0.0-1',
     'membership == 2.5.4-1',
     'frontend-core == 8.2.2-1',
     'cartridge-metrics-role == 0.1.3-1',
