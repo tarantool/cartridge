@@ -95,6 +95,37 @@ local function get_upstream_info(srv)
     end
 end
 
+function g.test_state_during_on_apply_config()
+    local states = g.master:exec(function()
+        local confapplier = require('cartridge.confapplier')
+        local roles = require('cartridge.roles')
+        local fiber = require('fiber')
+        local patch_config = require('cartridge').config_patch_clusterwide
+        local on_apply_config = roles.on_apply_config
+        local states = {}
+        roles.on_apply_config = function(conf, state)
+            states.before = confapplier.get_state()
+            states.result = state
+            fiber.yield()
+            states.after = confapplier.get_state()
+            return on_apply_config(conf, state)
+        end
+
+        assert(confapplier.wish_state('RolesConfigured') == 'RolesConfigured')
+        local ok, result, err = pcall(patch_config, {test = 'on_apply_config'})
+        roles.on_apply_config = on_apply_config
+        assert(ok and result, err or result)
+        states.final = confapplier.get_state()
+        return states
+    end)
+    t.assert_equals(states, {
+        before = 'ConfiguringRoles',
+        result = 'RolesConfigured',
+        after = 'ConfiguringRoles',
+        final = 'RolesConfigured',
+    })
+end
+
 function g.test_failover()
     local function _ro_map()
         local resp = g.cluster:server('slave'):graphql({query = [[{

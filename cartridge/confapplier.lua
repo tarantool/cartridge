@@ -348,8 +348,6 @@ local function apply_config(clusterwide_config)
     if not ok then
         state = 'OperationError'
     end
-    set_state(state, err)
-
     do
         local ok, err = pcall(roles.on_apply_config, config, state)
         if not ok then
@@ -357,6 +355,8 @@ local function apply_config(clusterwide_config)
         end
     end
 
+    -- Publish readiness only after the last role hook has returned.
+    set_state(state, err)
     return ok, err
 end
 
