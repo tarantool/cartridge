@@ -60,32 +60,33 @@ local function acquire_lock(lock_args)
     return true
 end
 
-local function set_leaders_impl(leaders)
-    if type(leaders) ~= 'table' then
-        local err = string.format(
-            "bad argument to #1 to set_leaders" ..
-            " (table expected, got %s)", type(leaders)
-        )
-        error(err, 2)
-    end
+local function owns_lock()
+    return lock.session_id == box.session.id()
+        and clock.monotonic() < lock.session_expiry
+end
 
-    if lock.session_id ~= box.session.id() then
+local function set_leaders_impl(leaders)
+    checks('table')
+
+    if not owns_lock() then
         return nil, 'You are not holding the lock'
     end
 
+    for _, leader in ipairs(leaders) do
+        if box.space.expelled_instance:get(leader[2]) ~= nil then
+            return nil, 'Appointment changed'
+        end
+    end
     local ordinal = box.sequence.leader_audit:next()
     for _, leader in ipairs(leaders) do
         local replicaset_uuid, instance_uuid = unpack(leader)
-        box.space.leader:upsert(
-            {replicaset_uuid, instance_uuid}, {{'=', 2, instance_uuid}}
-        )
+        box.space.leader:replace({replicaset_uuid, instance_uuid, ordinal})
         box.space.leader_audit:insert({
             ordinal, fiber.time(), replicaset_uuid, instance_uuid
         })
     end
-    notification:broadcast()
-
     box.on_commit(function()
+        notification:broadcast()
         for _, leader in ipairs(leaders) do
             log.info('Replicaset %s: new leader %s', leader[1], leader[2])
         end
@@ -101,7 +102,9 @@ end
 local function get_leaders()
     local ret = {}
     for _, v in box.space.leader:pairs() do
-        ret[v.replicaset_uuid] = v.instance_uuid
+        if v.instance_uuid ~= nil then
+            ret[v.replicaset_uuid] = v.instance_uuid
+        end
     end
 
     return ret
@@ -121,6 +124,10 @@ local function longpoll(timeout, after_ordinal)
 
     if after_ordinal == nil or after_ordinal < 0 then
         local ret = _G.get_leaders()
+        ret.revisions = {}
+        for _, leader in box.space.leader:pairs() do
+            ret.revisions[leader.replicaset_uuid] = leader.ordinal or 0
+        end
         ret.ordinal = latest_ordinal
         box.session.storage.ordinal = latest_ordinal
         return ret
@@ -132,10 +139,11 @@ local function longpoll(timeout, after_ordinal)
         -- respond immediately
     end
 
-    local ret = {ordinal = after_ordinal}
+    local ret = {ordinal = after_ordinal, revisions = {}}
     -- get everything > after_ordinal
     for _, v in box.space.leader_audit:pairs({after_ordinal}, {iterator = 'GT'}) do
-        ret[v.replicaset_uuid] = v.instance_uuid
+        ret[v.replicaset_uuid] = v.instance_uuid ~= nil and v.instance_uuid or nil
+        ret.revisions[v.replicaset_uuid] = v.ordinal
         ret.ordinal = v.ordinal
         box.session.storage.ordinal = v.ordinal
     end
@@ -150,35 +158,12 @@ local function get_coordinator()
     end
 end
 
-local function set_vclockkeeper_impl(replicaset_uuid, instance_uuid, ordinal, vclock)
-    checks('string', 'string', '?number', '?table')
-
-    local vclockkeeper = box.space.vclockkeeper:get({replicaset_uuid})
-    if ordinal ~= (vclockkeeper and vclockkeeper.ordinal)
-    and vclockkeeper.instance_uuid == instance_uuid
-    and vclock == nil
-    then
-        -- No update needed
-        return true
-    elseif ordinal ~= (vclockkeeper and vclockkeeper.ordinal) then
-        return nil, string.format(
-            "Ordinal comparison failed (requested %s, current %s)",
-            ordinal, (vclockkeeper and vclockkeeper.ordinal)
-        )
-    end
-
+local function store_vclockkeeper(replicaset_uuid, instance_uuid, vclock)
     local audit = box.space.vclockkeeper_audit:insert({nil, fiber.time(),
         replicaset_uuid, instance_uuid, vclock
     })
 
-    box.space.vclockkeeper:upsert(
-        {replicaset_uuid, instance_uuid, audit.ordinal, vclock},
-        {
-            {'=', 2, instance_uuid},
-            {'=', 3, audit.ordinal},
-            {'=', 4, vclock or box.NULL},
-        }
-    )
+    box.space.vclockkeeper:replace({replicaset_uuid, instance_uuid, audit.ordinal, vclock})
 
     box.on_commit(function()
         log.info('Replicaset %s: new vclockkeeper %s%s',
@@ -186,28 +171,67 @@ local function set_vclockkeeper_impl(replicaset_uuid, instance_uuid, ordinal, vc
             vclock == nil and ' (forceful)' or ''
         )
     end)
+end
 
+local function force_appoint_leaders_impl(leaders)
+    local ok, err = set_leaders_impl(leaders)
+    if ok == nil then
+        return nil, err
+    end
+
+    for _, leader in ipairs(leaders) do
+        local replicaset_uuid, instance_uuid = unpack(leader)
+        local keeper = box.space.vclockkeeper:get(replicaset_uuid)
+        if keeper == nil or keeper.instance_uuid ~= instance_uuid then
+            store_vclockkeeper(replicaset_uuid, instance_uuid)
+        end
+    end
     return true
 end
 
-local function set_vclockkeeper(...)
-    return box.atomic(set_vclockkeeper_impl, ...)
+local function force_appoint_leaders(...)
+    return box.atomic(force_appoint_leaders_impl, ...)
 end
 
-local function delete_replicasets(replicasets)
-    checks('table')
-    box.begin()
-    for _, replicaset_uuid in ipairs(replicasets) do
-        local deleted = box.space.leader:delete(replicaset_uuid)
-        box.space.vclockkeeper:delete(replicaset_uuid)
+local function remove_replicaset(replicaset_uuid)
+    local ordinal = box.sequence.leader_audit:next()
+    box.space.leader:replace({replicaset_uuid, box.NULL, ordinal})
+    box.space.leader_audit:insert({ordinal, fiber.time(), replicaset_uuid, box.NULL})
+    box.space.vclockkeeper:delete(replicaset_uuid)
+    box.on_commit(function()
+        notification:broadcast()
+        log.info('Replicaset %s removed', replicaset_uuid)
+    end)
+end
 
-        if deleted ~= nil then
-            box.on_commit(function()
-                log.info('Replicaset %s removed', replicaset_uuid)
-            end)
+-- Reconcile against the durable expelled-instance markers in topology.
+-- The scan and the exclusion of late activations are one transaction.
+local function reconcile_appointments_impl(replicasets, expelled)
+    checks('table', 'table')
+    if not owns_lock() then
+        return nil, 'You are not holding the lock'
+    end
+    for instance_uuid in pairs(expelled) do
+        if box.space.expelled_instance:get(instance_uuid) == nil then
+            box.space.expelled_instance:insert({instance_uuid})
         end
     end
-    box.commit()
+    local removed = {}
+    for _, space in ipairs({box.space.leader, box.space.vclockkeeper}) do
+        for _, tuple in space:pairs() do
+            if not replicasets[tuple.replicaset_uuid] and expelled[tuple.instance_uuid] then
+                removed[tuple.replicaset_uuid] = true
+            end
+        end
+    end
+    for replicaset_uuid in pairs(removed) do
+        remove_replicaset(replicaset_uuid)
+    end
+    return true
+end
+
+local function reconcile_appointments(...)
+    return box.atomic(reconcile_appointments_impl, ...)
 end
 
 local function get_vclockkeeper(replicaset_uuid)
@@ -216,6 +240,52 @@ local function get_vclockkeeper(replicaset_uuid)
         vclockkeeper = vclockkeeper:tomap({names_only = true})
     end
     return vclockkeeper
+end
+
+local function get_appointment(replicaset_uuid)
+    checks('string')
+    -- Both reads run in the same memtx TX thread without a yield.
+    local leader = box.space.leader:get(replicaset_uuid)
+    local keeper = get_vclockkeeper(replicaset_uuid)
+    local instance_uuid = leader and leader.instance_uuid
+    local candidate = instance_uuid or (keeper and keeper.instance_uuid)
+    local expelled = candidate ~= nil and box.space.expelled_instance:get(candidate) ~= nil
+    return {
+        instance_uuid = instance_uuid,
+        expelled = expelled or nil,
+        revision = leader and (leader.ordinal or 0),
+        vclockkeeper = keeper,
+        keeper_revision = keeper and keeper.ordinal or 0,
+    }
+end
+
+local function activate_impl(replicaset_uuid, instance_uuid, revision, keeper_revision, vclock)
+    checks('string', 'string', '?number', 'number', 'table')
+    if box.space.expelled_instance:get(instance_uuid) ~= nil then
+        return nil, 'Appointment changed'
+    end
+    local leader = box.space.leader:get(replicaset_uuid)
+    local keeper = box.space.vclockkeeper:get(replicaset_uuid)
+    if revision == nil then
+        if leader ~= nil then
+            return nil, 'Appointment changed'
+        end
+        if keeper ~= nil and keeper.instance_uuid ~= instance_uuid then
+            return nil, 'Vclockkeeper changed between calls'
+        end
+    elseif leader == nil or leader.instance_uuid ~= instance_uuid or (leader.ordinal or 0) ~= revision then
+        return nil, 'Appointment changed'
+    end
+    if keeper_revision ~= (keeper and keeper.ordinal or 0) then
+        return nil, 'Vclockkeeper changed between calls'
+    end
+
+    store_vclockkeeper(replicaset_uuid, instance_uuid, vclock)
+    return true
+end
+
+local function activate(...)
+    return box.atomic(activate_impl, ...)
 end
 
 local function set_identification_string(new, prev)
@@ -284,12 +354,14 @@ local function cfg()
     rawset(_G, 'get_lock_delay', get_lock_delay)
     rawset(_G, 'acquire_lock', acquire_lock)
     rawset(_G, 'set_leaders', set_leaders)
+    rawset(_G, 'force_appoint_leaders', force_appoint_leaders)
+    rawset(_G, 'activate', activate)
+    rawset(_G, 'get_appointment', get_appointment)
     rawset(_G, 'get_leaders', get_leaders)
     rawset(_G, 'longpoll', longpoll)
     rawset(_G, 'get_coordinator', get_coordinator)
-    rawset(_G, 'set_vclockkeeper', set_vclockkeeper)
     rawset(_G, 'get_vclockkeeper', get_vclockkeeper)
-    rawset(_G, 'delete_replicasets', delete_replicasets)
+    rawset(_G, 'reconcile_appointments', reconcile_appointments)
     rawset(_G, 'set_identification_string', set_identification_string)
 
     ------------------------------------------------------------------------
@@ -301,11 +373,15 @@ local function cfg()
     box.schema.func.create('get_lock_delay', { if_not_exists = true })
     box.schema.func.create('acquire_lock', { if_not_exists = true })
     box.schema.func.create('set_leaders', { if_not_exists = true })
+    box.schema.func.create('force_appoint_leaders', { if_not_exists = true })
+    box.schema.func.create('activate', { if_not_exists = true })
+    box.schema.func.create('get_appointment', { if_not_exists = true })
     box.schema.func.create('get_leaders', { if_not_exists = true })
     box.schema.func.create('longpoll', { if_not_exists = true })
-    box.schema.func.create('set_vclockkeeper', { if_not_exists = true })
+    box.schema.func.drop('set_vclockkeeper', { if_exists = true })
     box.schema.func.create('get_vclockkeeper', { if_not_exists = true })
-    box.schema.func.create('delete_replicasets', { if_not_exists = true })
+    box.schema.func.drop('delete_replicasets', { if_exists = true })
+    box.schema.func.create('reconcile_appointments', { if_not_exists = true })
     box.schema.func.create('set_identification_string', { if_not_exists = true })
 
     ------------------------------------------------------------------------
@@ -334,14 +410,12 @@ local function cfg()
     box.schema.sequence.create('leader_audit', {
         if_not_exists = true
     })
-    box.schema.space.create('leader_audit', {
-        format = {
-            { name = 'ordinal', type = 'unsigned', is_nullable = false },
-            { name = 'time', type = 'number', is_nullable = false },
-            { name = 'replicaset_uuid', type = 'string', is_nullable = false },
-            { name = 'instance_uuid', type = 'string', is_nullable = false },
-        },
-        if_not_exists = true,
+    box.schema.space.create('leader_audit', {if_not_exists = true})
+    box.space.leader_audit:format({
+        { name = 'ordinal', type = 'unsigned', is_nullable = false },
+        { name = 'time', type = 'number', is_nullable = false },
+        { name = 'replicaset_uuid', type = 'string', is_nullable = false },
+        { name = 'instance_uuid', type = 'string', is_nullable = true },
     })
 
     box.space.leader_audit:create_index('ordinal', {
@@ -355,12 +429,11 @@ local function cfg()
     })
 
     ------------------------------------------------------------------------
-    box.schema.space.create('leader', {
-        format = {
-            { name = 'replicaset_uuid', type = 'string', is_nullable = false },
-            { name = 'instance_uuid', type = 'string', is_nullable = false },
-        },
-        if_not_exists = true,
+    box.schema.space.create('leader', {if_not_exists = true})
+    box.space.leader:format({
+        { name = 'replicaset_uuid', type = 'string', is_nullable = false },
+        { name = 'instance_uuid', type = 'string', is_nullable = true },
+        { name = 'ordinal', type = 'unsigned', is_nullable = true },
     })
 
     box.space.leader:create_index('replicaset_uuid', {
@@ -412,6 +485,16 @@ local function cfg()
     })
 
     ------------------------------------------------------------------------
+    box.schema.space.create('expelled_instance', {
+        format = {{name = 'instance_uuid', type = 'string'}},
+        if_not_exists = true,
+    })
+    box.space.expelled_instance:create_index('instance_uuid', {
+        parts = {{field = 'instance_uuid', type = 'string'}},
+        if_not_exists = true,
+    })
+
+    ------------------------------------------------------------------------
     box.schema.space.create('identification_string', {
         format = {
             { name = 'id_name', type = 'string', is_nullable = false },
@@ -432,6 +515,7 @@ local function cfg()
     box.schema.user.grant('client', 'read,write', 'space', 'coordinator_audit', { if_not_exists = true })
     box.schema.user.grant('client', 'read,write', 'space', 'leader_audit', { if_not_exists = true })
     box.schema.user.grant('client', 'read,write', 'space', 'leader', { if_not_exists = true })
+    box.schema.user.grant('client', 'read,write', 'space', 'expelled_instance', { if_not_exists = true })
     box.schema.user.grant('client', 'read,write', 'space', 'vclockkeeper', { if_not_exists = true })
     box.schema.user.grant('client', 'read,write', 'space', 'vclockkeeper_audit', { if_not_exists = true })
     box.schema.user.grant('client', 'read,write', 'space', 'identification_string', { if_not_exists = true })
@@ -442,11 +526,13 @@ local function cfg()
     box.schema.user.grant('client', 'execute', 'function', 'get_lock_delay', { if_not_exists = true })
     box.schema.user.grant('client', 'execute', 'function', 'acquire_lock', { if_not_exists = true })
     box.schema.user.grant('client', 'execute', 'function', 'set_leaders', { if_not_exists = true })
+    box.schema.user.grant('client', 'execute', 'function', 'force_appoint_leaders', { if_not_exists = true })
+    box.schema.user.grant('client', 'execute', 'function', 'activate', { if_not_exists = true })
+    box.schema.user.grant('client', 'execute', 'function', 'get_appointment', { if_not_exists = true })
     box.schema.user.grant('client', 'execute', 'function', 'get_leaders', { if_not_exists = true })
-    box.schema.user.grant('client', 'execute', 'function', 'set_vclockkeeper', { if_not_exists = true })
     box.schema.user.grant('client', 'execute', 'function', 'get_vclockkeeper', { if_not_exists = true })
     box.schema.user.grant('client', 'execute', 'function', 'longpoll', { if_not_exists = true })
-    box.schema.user.grant('client', 'execute', 'function', 'delete_replicasets', { if_not_exists = true })
+    box.schema.user.grant('client', 'execute', 'function', 'reconcile_appointments', { if_not_exists = true })
     box.schema.user.grant('client', 'execute', 'function', 'set_identification_string', { if_not_exists = true })
 
     -- Enable listen port only after all spaces are set up

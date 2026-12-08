@@ -113,6 +113,23 @@ function g.test_locks()
     )
 end
 
+function g.test_reconcile_appointments_requires_lock()
+    local coordinator = create_client(g.stateboard):get_session()
+    t.assert(coordinator:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    t.assert(coordinator:set_leaders({{'A', 'a1'}}, true))
+
+    local ret, err = g.stateboard:call('reconcile_appointments', {{}, {a1 = true}})
+    t.assert_equals(ret, nil)
+    t.assert_equals(err, 'You are not holding the lock')
+    t.assert_equals(coordinator:get_leaders(), {A = 'a1'})
+    t.assert_equals(coordinator:get_vclockkeeper('A').instance_uuid, 'a1')
+
+    local _, err = coordinator.connection:call('reconcile_appointments', {{}, {a1 = true}})
+    t.assert_equals(err, nil)
+    t.assert_equals(coordinator:get_leaders(), {})
+    t.assert_equals(coordinator:get_vclockkeeper('A'), nil)
+end
+
 function g.test_appointments()
     local c = create_client(g.stateboard):get_session()
     local kid = uuid.str()
@@ -131,7 +148,12 @@ function g.test_appointments()
         {A = 'a1', B = 'b1'}
     )
 
-    local ok, err = c:set_leaders({{'A', 'a2'}, {'A', 'a3'}})
+    local appointment = t.assert(c:get_appointment('A'))
+    t.assert(c:activate('A', 'a1', appointment, {10}))
+    t.assert(c:set_leaders({{'A', 'a2'}}))
+    local appointment = c:get_appointment('A')
+
+    local ok, err = c:set_leaders({{'A', 'a2'}, {'A', 'a3'}}, true)
     t.assert_equals(ok, nil)
     t.assert_equals(err.class_name, 'NetboxCallError')
     if helpers.tarantool_version_ge('2.8.0') then
@@ -141,6 +163,13 @@ function g.test_appointments()
         t.assert_str_matches(err.err, "\"localhost:13301\": Duplicate key exists" ..
             " in unique index 'ordinal' in space 'leader_audit'.*")
     end
+
+    t.assert_equals(c:get_appointment('A'), appointment)
+    t.assert(c:set_leaders({{'A', 'a2'}}, true))
+    t.assert_equals(c:get_vclockkeeper('A'), {
+        replicaset_uuid = 'A',
+        instance_uuid = 'a2',
+    })
 end
 
 function g.test_longpolling()
@@ -243,6 +272,14 @@ function g.test_outage()
         {c1:acquire_lock(payload)},
         {true}
     )
+
+    local ok, err = c1:set_leaders({{'A', 'a1'}}, true)
+    t.assert_equals(ok, nil)
+    t.assert_covers(err, {
+        class_name = 'SessionError',
+        err = 'You are not holding the lock'
+    })
+    t.assert_equals(c1:get_leaders(), {})
 
     local c2 = create_client(g.stateboard):get_session()
     t.assert_equals(
@@ -361,84 +398,168 @@ function g.test_box_options()
     )
 end
 
-function g.test_vclockkeeper()
-    local client = create_client(g.stateboard)
-    local session = client:get_session()
+function g.test_bootstrap_after_coordinator()
+    local owner = create_client(g.stateboard):get_session()
+    local peer = create_client(g.stateboard):get_session()
+    t.assert(owner:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    t.assert(owner:set_leaders({{'A', 'a1'}}, true))
 
-    local ok, err = session:get_vclockkeeper('A')
+    local unused = t.assert(peer:get_appointment('B'))
+    t.assert_equals(unused.revision, nil)
+    t.assert(peer:activate('B', 'b1', unused, {10}))
+    local ok, err = peer:activate('B', 'b1', unused, {11})
     t.assert_equals(ok, nil)
-    t.assert_equals(err, nil)
+    t.assert_equals(err.err, 'Vclockkeeper changed between calls')
+    local provisional = t.assert(peer:get_appointment('B'))
+    t.assert_equals(provisional.revision, nil)
+    t.assert_equals(provisional.vclockkeeper.instance_uuid, 'b1')
+    local ok, err = peer:activate('B', 'b2', provisional, {20})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Vclockkeeper changed between calls')
+    t.assert_equals(peer:get_leaders(), {A = 'a1'})
 
-    local ok, err = session:set_vclockkeeper('A', 'a1')
-    t.assert_equals({ok, err}, {true, nil})
-    t.assert_equals(session:get_vclockkeeper('A'), {
-        replicaset_uuid = 'A',
-        instance_uuid = 'a1',
-    })
-
-    local ok, err = session:set_vclockkeeper('A', 'a1', {[1] = 10})
-    t.assert_equals({ok, err}, {true, nil})
-    t.assert_equals(session:get_vclockkeeper('A'), {
-        replicaset_uuid = 'A',
-        instance_uuid = 'a1',
-        vclock = {[1] = 10},
-    })
-
-    local ok, err = session:set_vclockkeeper('A', 'a1')
-    t.assert_equals({ok, err}, {true, nil})
-    t.assert_equals(session:get_vclockkeeper('A'), {
-        replicaset_uuid = 'A',
-        instance_uuid = 'a1',
-        vclock = {[1] = 10},
-    })
-
-    local ok, err = session:set_vclockkeeper('A', 'a2')
-    t.assert_equals({ok, err}, {true, nil})
-    t.assert_equals(session:get_vclockkeeper('A'), {
-        replicaset_uuid = 'A',
-        instance_uuid = 'a2',
-    })
-
-    local function set_vclockkeeper_async(r, s, vclock)
-        local chan = fiber.channel(1)
-        fiber.new(function()
-            chan:put({session:set_vclockkeeper(r, s, vclock)})
-        end)
-        return chan
+    t.assert(owner:set_leaders({{'B', 'b1'}}, true))
+    t.assert_equals(peer:get_vclockkeeper('B').vclock, {10})
+    local ok, err = peer:activate('B', 'b1', provisional, {30})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Appointment changed')
+    t.assert(owner:reconcile_appointments({A = true}, {b1 = true}))
+    for _, snapshot in ipairs({unused, provisional, t.assert(peer:get_appointment('B'))}) do
+        local ok, err = peer:activate('B', 'b1', snapshot, {40})
+        t.assert_equals(ok, nil)
+        t.assert_equals(err.err, 'Appointment changed')
     end
+    t.assert_equals(peer:get_vclockkeeper('B'), nil)
+    t.assert_equals(peer:get_leaders(), {A = 'a1'})
+end
 
-    g.stateboard.process:kill('STOP')
-    local c1 = set_vclockkeeper_async('A', 'a3', {[1] = 101})
-    local c2 = set_vclockkeeper_async('A', 'a3', {[1] = 102})
-    fiber.sleep(0)
-    g.stateboard.process:kill('CONT')
+function g.test_concurrent_activation()
+    local c1 = create_client(g.stateboard):get_session()
+    local c2 = create_client(g.stateboard):get_session()
+    local appointment = t.assert(c1:get_appointment('A'))
+    local replies = fiber.channel(2)
+    for i, session in ipairs({c1, c2}) do
+        fiber.create(function()
+            local ok, err = session:activate('A', 'a1', appointment, {i})
+            replies:put({ok = ok, err = err, value = i})
+        end)
+    end
+    local first = t.assert(replies:get(3))
+    local second = t.assert(replies:get(3))
+    local winner, loser = first, second
+    if not first.ok then
+        winner, loser = second, first
+    end
+    t.assert_equals(winner.ok, true)
+    t.assert_equals(loser.ok, nil)
+    t.assert_equals(loser.err.err, 'Vclockkeeper changed between calls')
+    t.assert_equals(c1:get_vclockkeeper('A').vclock, {winner.value})
+end
 
-    t.assert_equals(c1:get(), {true, nil})
-    local ret2, err2 = unpack(c2:get())
-    t.assert_equals(ret2, nil)
-    t.assert_equals(err2.class_name, 'SessionError')
-    t.assert_str_matches(err2.err,
-        'Ordinal comparison failed %(requested %d+, current %d+%)'
-    )
+function g.test_reconcile_expelled_instances()
+    local owner = create_client(g.stateboard):get_session()
+    local peer = create_client(g.stateboard):get_session()
+    t.assert(owner:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    local absent = t.assert(peer:get_appointment('A'))
+    local provisional = t.assert(peer:get_appointment('B'))
+    t.assert(peer:activate('B', 'b1', provisional, {10}))
+    t.assert(owner:set_leaders({{'C', 'c1'}, {'D', 'd1'}}, true))
+    t.assert(peer:activate('E', 'e1', peer:get_appointment('E'), {10}))
 
-    t.assert_equals(session:get_vclockkeeper('A').vclock, {[1] = 101})
+    -- A was removed before its first write; B has only a provisional keeper.
+    -- C is still in topology and D belongs to an unrelated topology.
+    t.assert(owner:reconcile_appointments({C = true, E = true}, {a1 = true, b1 = true, c1 = true, e1 = true}))
+    for _, snapshot in ipairs({absent, t.assert(peer:get_appointment('A'))}) do
+        local ok, err = peer:activate('A', 'a1', snapshot, {20})
+        t.assert_equals(ok, nil)
+        t.assert_equals(err.err, 'Appointment changed')
+    end
+    t.assert_equals(peer:get_vclockkeeper('A'), nil)
+    t.assert_equals(peer:get_vclockkeeper('B'), nil)
+    t.assert_equals(peer:get_leaders(), {C = 'c1', D = 'd1'})
+    t.assert_equals(peer:get_vclockkeeper('D').instance_uuid, 'd1')
+    local appointment = t.assert(peer:get_appointment('C'))
+    t.assert_equals(appointment.expelled, true)
+    t.assert_equals(peer:get_appointment('E').expelled, true)
+    -- A consistent successor can still use the old keeper's clock.
+    t.assert(owner:set_leaders({{'C', 'c2'}}))
+    local successor = t.assert(peer:get_appointment('C'))
+    t.assert_equals(successor.expelled, nil)
+    t.assert_equals(successor.vclockkeeper.instance_uuid, 'c1')
+    t.assert(peer:activate('C', 'c2', successor, {20}))
+    local ok, err = peer:activate('C', 'c1', appointment, {20})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Appointment changed')
 
-    g.stateboard.process:kill('STOP')
-    local c1 = set_vclockkeeper_async('B', 'b1')
-    local c2 = set_vclockkeeper_async('B', 'b2')
-    fiber.sleep(0)
-    g.stateboard.process:kill('CONT')
+    -- The same replicaset UUID may be reused with a new instance UUID.
+    t.assert(peer:activate('A', 'a2', peer:get_appointment('A'), {30}))
+    t.assert(owner:set_leaders({{'B', 'b2'}}, true))
+    local ok, err = owner:set_leaders({{'D', 'd2'}, {'A', 'a1'}}, true)
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Appointment changed')
+    t.assert_equals(peer:get_leaders(), {B = 'b2', C = 'c2', D = 'd1'})
+    local ok, err = peer:reconcile_appointments({}, {d1 = true})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'You are not holding the lock')
+end
 
-    t.assert_equals(c1:get(), {true, nil})
-    local ret2, err2 = unpack(c2:get())
-    t.assert_equals(ret2, nil)
-    t.assert_equals(err2.class_name, 'SessionError')
-    t.assert_str_matches(err2.err,
-        'Ordinal comparison failed %(requested nil, current %d+%)'
-    )
+function g.test_longpoll_appointment_revision()
+    local owner = create_client(g.stateboard):get_session()
+    local client = create_client(g.stateboard)
+    t.assert(owner:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    t.assert(owner:set_leaders({{'A', 'a1'}}, true))
+    local leaders, err, revisions = client:longpoll(0)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {A = 'a1'})
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+    local old_revision = revisions.A
 
-    t.assert_equals(session:get_vclockkeeper('B'), {
-        replicaset_uuid = 'B',
-        instance_uuid = 'b1',
+    t.assert(owner:set_leaders({{'A', 'a2'}}, true))
+    t.assert(owner:set_leaders({{'A', 'a1'}}))
+    -- Stateboard coalesces both intermediate appointments into one response.
+    local leaders, err, revisions = client:longpoll(0)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {A = 'a1'})
+    t.assert_not_equals(revisions.A, old_revision)
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+
+    t.assert(owner:reconcile_appointments({}, {a1 = true}))
+    local leaders, err, revisions = client:longpoll(0)
+    t.assert_equals(err, nil)
+    t.assert_equals(leaders, {})
+    t.assert_equals(revisions.A, owner:get_appointment('A').revision)
+end
+
+function g.test_vclockkeeper()
+    local session = create_client(g.stateboard):get_session()
+    t.assert_equals(session:get_leaders(), {})
+    t.assert_equals(session.set_vclockkeeper, nil)
+    t.assert_error_msg_contains('set_vclockkeeper', session.connection.call,
+        session.connection, 'set_vclockkeeper', {'A', 'a1'})
+
+    t.assert(session:activate('A', 'a1', session:get_appointment('A'), {10}))
+    local ok, err = session:activate('A', 'a2', session:get_appointment('A'), {20})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Vclockkeeper changed between calls')
+
+    t.assert(session:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    t.assert(session:set_leaders({{'A', 'a1'}}, true))
+    t.assert_equals(session:get_vclockkeeper('A'), {
+        replicaset_uuid = 'A',
+        instance_uuid = 'a1',
+        vclock = {10},
     })
+
+    local appointment = t.assert(session:get_appointment('A'))
+    t.assert(session:activate('A', 'a1', appointment, {101}))
+    local ok, err = session:activate('A', 'a1', appointment, {102})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Vclockkeeper changed between calls')
+    t.assert_equals(session:get_vclockkeeper('A').vclock, {101})
+
+    t.assert(session:reconcile_appointments({}, {a1 = true}))
+    local ok, err = session:activate('A', 'a1', session:get_appointment('A'), {103})
+    t.assert_equals(ok, nil)
+    t.assert_equals(err.err, 'Appointment changed')
+    t.assert_equals(session:get_vclockkeeper('A'), nil)
 end

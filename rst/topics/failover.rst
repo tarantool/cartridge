@@ -221,6 +221,20 @@ Manual election mode is supported only when all of the following are true:
    automatically. If you need fencing in stateful failover, prefer Cartridge
    fencing (``failover.fencing_enabled``).
 
+When a manual election leader loses its appointment or Cartridge fencing
+actuates, Cartridge switches it to read-only and demotes it if the remaining
+enabled replicas can form a synchronous quorum. Demotion freezes pending
+synchronous transactions until a new leader takes over the queue.
+
+A finite ``replication_synchro_timeout`` can expire before demotion. Configure
+fencing and the synchronous timeout so the old leader can demote before
+rolling back its pending transactions. In particular,
+``fencing_timeout + fencing_pause < replication_synchro_timeout`` is only a
+necessary timing budget, not a guarantee: provider requests and fiber
+scheduling also take time. Demotion cannot undo a rollback that already
+happened. This change does not protect asynchronous writes or change timeout
+defaults.
+
 To migrate a replicaset with restart, set startup configuration on every
 instance of the replicaset:
 

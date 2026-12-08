@@ -7,6 +7,7 @@ local stateboard_client = require('cartridge.stateboard-client')
 
 local g_etcd2 = t.group('integration.switchover.etcd2')
 local g_stateboard = t.group('integration.switchover.stateboard')
+local g_stateboard_vshard = t.group('integration.switchover.vshard.stateboard')
 local g_manual_etcd2 = t.group('integration.switchover.manual_election.etcd2')
 local g_manual_stateboard = t.group('integration.switchover.manual_election.stateboard')
 local g_manual_quorum_etcd2 = t.group('integration.switchover.manual_election_quorum.etcd2')
@@ -41,17 +42,17 @@ local function setup_cluster(g, opts)
 
     g.cluster = helpers.Cluster:new({
         datadir = g.datadir,
-        use_vshard = false,
+        use_vshard = opts.with_vshard or false,
         server_command = helpers.entrypoint('srv_basic'),
         cookie = helpers.random_cookie(),
         env = helpers.merge_env({}, opts.extra_env or {}),
         replicasets = {{
             uuid = uA,
-            roles = {},
+            roles = opts.with_vshard and {'vshard-router'} or {},
             servers = {{alias = 'A1', instance_uuid = uA1}},
         }, {
             uuid = uB,
-            roles = {},
+            roles = opts.with_vshard and {'vshard-storage'} or {},
             servers = b_servers,
         }},
     })
@@ -72,6 +73,7 @@ local function setup_stateboard_group(g, opts)
     end
 
     g.is_etcd2 = false
+    g.with_vshard = opts.with_vshard
     g.datadir = fio.tempdir()
 
     fio.mktree(fio.pathjoin(g.datadir, 'stateboard'))
@@ -107,6 +109,7 @@ local function setup_stateboard_group(g, opts)
     setup_cluster(g, {
         extra_env = opts.extra_env,
         with_b3 = opts.with_b3,
+        with_vshard = opts.with_vshard,
     })
 
     B1:call('box.schema.sequence.create', {'test'})
@@ -182,9 +185,7 @@ local function before_each(g)
     helpers.retrying({}, function()
         t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
     end)
-    t.assert(g.session:set_vclockkeeper(uA, uA1))
-    t.assert(g.session:set_vclockkeeper(uB, uB1))
-    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}))
+    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}, true))
 
     helpers.retrying({}, function()
         t.assert_equals(helpers.list_cluster_issues(A1), {})
@@ -206,6 +207,11 @@ local manual_quorum_groups = {
 }
 
 local group_setups = {
+    {
+        group = g_stateboard_vshard,
+        setup = setup_stateboard_group,
+        opts = {net_box_port = 14421, with_vshard = true},
+    },
     {
         group = g_stateboard,
         setup = setup_stateboard_group,
@@ -319,6 +325,23 @@ local function add_with_manual_quorum(name, fn, quorum_fn)
     register_test(manual_quorum_groups, name, quorum_fn)
 end
 
+function g_etcd2.test_caches_appointment_without_leader()
+    B2:exec(function(replicaset_uuid)
+        local vars = require('cartridge.vars').new('cartridge.failover')
+        vars.cache.active_leaders[replicaset_uuid] = nil
+    end, {uA})
+
+    t.assert(g_etcd2.session:set_leaders({{uA}}))
+    local ok, err = pcall(helpers.retrying, {}, function()
+        t.assert_equals(B2:exec(function(replicaset_uuid)
+            local leader = require('cartridge.failover').get_active_leaders()[replicaset_uuid]
+            return leader and leader == nil
+        end, {uA}), true)
+    end)
+    t.assert(g_etcd2.session:set_leaders({{uA, uA1}}, true))
+    t.assert(ok, err)
+end
+
 add('test_2pc_forceful', function(g)
     -- Testing scenario:
     -- 1. Promote B1 as a leader
@@ -329,8 +352,7 @@ add('test_2pc_forceful', function(g)
     -- 6. Expect it to become rw
 
     -- Prevent wait_lsn from accomplishing successfully
-    t.assert(g.session:set_vclockkeeper(uB, 'nobody'))
-    t.assert(g.session:set_leaders({{uB, 'nobody'}}))
+    t.assert(g.session:set_leaders({{uB, 'nobody'}}, true))
     helpers.retrying({}, function()
         t.assert_equals(B1:eval(q_leadership, {uB}), 'nobody')
     end)
@@ -376,13 +398,103 @@ add('test_2pc_forceful', function(g)
     )
 
     -- Manually set B1 as vclockkeeper
-    t.assert(g.session:set_vclockkeeper(uB, uB1))
+    t.assert(g.session:set_leaders({{uB, uB1}}, true))
 
     -- Expect it to become rw
     helpers.retrying({}, function()
         t.assert_equals(B1:eval(q_readonliness), false)
         t.assert_equals(B1:eval(q_is_vclockkeeper), true)
     end)
+end)
+
+local function test_2pc_during_wait_lsn(g, paused)
+    local candidate = B2
+    if paused then
+        -- Make the topology's first instance a candidate for switchover.
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        helpers.retrying({}, function()
+            t.assert_equals(B1:eval(q_readonliness), true)
+            t.assert_equals(B2:eval(q_readonliness), false)
+        end)
+        g.client:drop_session()
+        g.session = g.client:get_session()
+        helpers.retrying({}, function()
+            t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+        end)
+        candidate = B1
+    end
+    candidate:exec(function()
+        local fiber = require('fiber')
+        local utils = require('cartridge.utils')
+        local wait_lsn = utils.wait_lsn
+        local release = fiber.channel(1)
+        _G.test_failover.wait_lsn_release = release
+        _G.test_failover.wait_lsn_restore = wait_lsn
+        utils.wait_lsn = function(...)
+            utils.wait_lsn = wait_lsn
+            _G.test_failover.wait_lsn_fiber = fiber.self()
+            release:get(10)
+            return wait_lsn(...)
+        end
+    end)
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, candidate.instance_uuid}}))
+        helpers.retrying({}, function()
+            t.assert(candidate:eval('return _G.test_failover.wait_lsn_fiber ~= nil'))
+        end)
+        local q_state = [[return require('cartridge.confapplier').get_state()]]
+        helpers.retrying({}, function()
+            t.assert_equals(A1:eval(q_state), 'RolesConfigured')
+            t.assert_equals(B1:eval(q_state), 'RolesConfigured')
+            t.assert_equals(B2:eval(q_state), 'RolesConfigured')
+        end)
+        if paused then
+            candidate:call('__cartridge_failover_pause')
+        end
+        t.assert(A1:call('package.loaded.cartridge.failover_set_params', {{mode = 'disabled'}}))
+        t.assert_equals(B1:eval('return box.cfg.read_only'), false)
+        t.assert_equals(candidate:eval(q_leadership, {uB}), uB1)
+        helpers.retrying({}, function()
+            t.assert_equals(B1:eval(q_readonliness), false)
+            t.assert_equals(B2:eval(q_readonliness), true)
+            local status = candidate:eval('return _G.test_failover.wait_lsn_fiber:status()')
+            t.assert_equals(status, 'dead')
+        end)
+    end)
+    candidate:exec(function()
+        _G.__cartridge_failover_resume()
+        require('cartridge.utils').wait_lsn = _G.test_failover.wait_lsn_restore
+        _G.test_failover.wait_lsn_release:put(true, 0)
+        _G.test_failover.wait_lsn_release = nil
+        _G.test_failover.wait_lsn_restore = nil
+        _G.test_failover.wait_lsn_fiber = nil
+    end)
+
+    -- Restore the original appointment before reenabling stateful failover.
+    g.client:drop_session()
+    g.session = g.client:get_session()
+    helpers.retrying({}, function()
+        t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    end)
+    t.assert(g.session:set_leaders({{uB, uB1}}, true))
+    local params = A1:call('package.loaded.cartridge.failover_get_params')
+    if params.mode == 'disabled' then
+        t.assert(A1:call('package.loaded.cartridge.failover_set_params', {{mode = 'stateful'}}))
+    end
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+        t.assert_equals(B2:eval(q_readonliness), true)
+    end)
+    t.assert(ok, err)
+end
+
+add_without_manual('test_2pc_during_wait_lsn', function(g)
+    test_2pc_during_wait_lsn(g, false)
+end)
+
+add_without_manual('test_disable_during_paused_activation', function(g)
+    test_2pc_during_wait_lsn(g, true)
 end)
 
 local function test_promotion_forceful(g, opts)
@@ -415,7 +527,7 @@ local function test_promotion_forceful(g, opts)
     })
 
     -- Manually set B2 as vclockkeeper
-    t.assert(g.session:set_vclockkeeper(uB, uB2))
+    t.assert(g.session:set_leaders({{uB, uB2}}, true))
 
     -- Expect it to become rw
     helpers.retrying({}, function()
@@ -460,7 +572,9 @@ add('test_promotion_abortion', function(g)
         _r = box.cfg.replication
         box.cfg({replication = {}})
     ]])
-    B1:call('box.sequence.test:next')
+    helpers.retrying({}, function()
+        B1:call('box.sequence.test:next')
+    end)
 
     -- Promote B2
     t.assert(g.session:set_leaders({{uB, uB2}}))
@@ -536,7 +650,9 @@ add('test_promotion_late', function(g)
         _r = box.cfg.replication
         box.cfg({replication = {}})
     ]])
-    B1:call('box.sequence.test:next')
+    helpers.retrying({}, function()
+        B1:call('box.sequence.test:next')
+    end)
 
     -- Promote B2
     t.assert(g.session:set_leaders({{uB, uB2}}))
@@ -582,6 +698,381 @@ add('test_promotion_late', function(g)
     end)
 end)
 
+add('test_get_lsn_waits_for_activation', function(g)
+    B2:exec(function()
+        local fiber = require('fiber')
+        local reached = fiber.channel(1)
+        local resume = fiber.channel(1)
+
+        if box.cfg.election_mode == 'manual' then
+            local promote = box.ctl.promote
+            rawset(box.ctl, 'promote', function(...)
+                rawset(box.ctl, 'promote', promote)
+                reached:put(true)
+                assert(resume:get(10))
+                return promote(...)
+            end)
+        else
+            local session = require('cartridge.vars').new('cartridge.failover').client:get_session()
+            local activate = session.activate
+            session.activate = function(self, ...)
+                local ok, err = activate(self, ...)
+                if ok then
+                    self.activate = activate
+                    reached:put(true)
+                    assert(resume:get(10))
+                end
+                return ok, err
+            end
+        end
+        _G.test_failover.activation_reached = reached
+        _G.test_failover.resume_activation = resume
+    end)
+
+    t.assert(g.session:set_leaders({{uB, uB2}}))
+    local reached = B2:exec(function()
+        local reached = _G.test_failover.activation_reached
+        _G.test_failover.activation_reached = nil
+        return reached:get(5)
+    end)
+    t.assert(reached)
+    t.assert_equals(g.session:get_vclockkeeper(uB).instance_uuid, uB2)
+    t.assert_equals(B2:eval(q_readonliness), true)
+
+    local ok, err = pcall(B2.call, B2, '__cartridge_failover_get_lsn', {0.1})
+    B2:exec(function()
+        local resume = _G.test_failover.resume_activation
+        _G.test_failover.resume_activation = nil
+        resume:put(true)
+    end)
+    t.assert_equals(ok, false, err)
+    helpers.retrying({}, function()
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
+register_test(manual_groups, 'test_activation_waits_for_synchro_queue', function(g)
+    B2:exec(function()
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            promote()
+            local synchro = box.info.synchro
+            rawset(synchro.queue, 'term', 0)
+            rawset(box.info, 'synchro', synchro)
+        end)
+    end)
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        helpers.retrying({}, function()
+            t.assert(B2:eval([[return rawget(box.info, 'synchro') ~= nil]]))
+        end)
+        t.assert_equals(B2:eval('return box.cfg.read_only'), true)
+        t.assert_equals(B2:exec(function()
+            local failover = require('cartridge.failover')
+            local vshard_utils = require('cartridge.vshard-utils')
+            return {
+                is_rw = failover.is_rw(),
+                is_leader = failover.is_leader(),
+                vshard_ro = vshard_utils.get_vshard_config('default', {vshard = {}}).read_only,
+            }
+        end), {is_rw = false, is_leader = false, vshard_ro = true})
+
+        local reported, lsn = pcall(B2.call, B2, '__cartridge_failover_get_lsn', {0.1})
+        t.assert_equals(reported, false, lsn)
+    end)
+    B2:exec(function() rawset(box.info, 'synchro', nil) end)
+    t.assert(ok, err)
+
+    helpers.retrying({}, function()
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
+add('test_activation_rejects_delayed_reply', function(g)
+    B2:exec(function()
+        local fiber = require('fiber')
+        local client = require('cartridge.vars').new('cartridge.failover').client
+        local session = client:get_session()
+        local activate = session.activate
+        local promote = box.ctl.promote
+        _G.test_failover.promote_calls = 0
+        if promote ~= nil then
+            rawset(box.ctl, 'promote', function(...)
+                _G.test_failover.promote_calls = _G.test_failover.promote_calls + 1
+                return promote(...)
+            end)
+        end
+        local longpoll = client.longpoll
+        local reached, resume, watch = fiber.channel(2), fiber.channel(2), fiber.channel(1)
+        local hold_watch, count = false, 0
+        client.longpoll = function(self, ...)
+            local leaders, err, revisions = longpoll(self, ...)
+            if hold_watch then
+                assert(watch:get(10), 'Watch was not resumed')
+            end
+            return leaders, err, revisions
+        end
+        session.activate = function(self, rs, instance, appointment, vclock)
+            assert(box.cfg.read_only)
+            hold_watch = true
+            local ok, err = activate(self, rs, instance, appointment, vclock)
+            if ok and count < 2 then
+                count = count + 1
+                reached:put(appointment.revision)
+                assert(resume:get(10), 'Activation was not resumed')
+            end
+            return ok, err
+        end
+        _G.test_failover.activation_reached = reached
+        _G.test_failover.resume_activation = resume
+        _G.test_failover.restore_activation = function()
+            hold_watch = false
+            client.longpoll = longpoll
+            session.activate = activate
+            rawset(box.ctl, 'promote', promote)
+            _G.test_failover.promote_calls = nil
+            watch:put(true, 0)
+            resume:put(true, 0)
+            resume:put(true, 0)
+            _G.test_failover.activation_reached = nil
+            _G.test_failover.resume_activation = nil
+        end
+    end)
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        local first = t.assert(g.session:get_appointment(uB))
+        t.assert_equals(B2:eval('return _G.test_failover.activation_reached:get(5)'), first.revision)
+
+        t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+        t.assert(g.session:set_leaders({{uB, uB1}}, true))
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        local second = t.assert(g.session:get_appointment(uB))
+        t.assert_not_equals(first.revision, second.revision)
+        B2:exec(function() _G.test_failover.resume_activation:put(true) end)
+
+        -- The watch is held back; only a fresh provider read can detect ABA.
+        t.assert_equals(B2:eval('return _G.test_failover.activation_reached:get(5)'), second.revision)
+        t.assert_equals(B2:eval('return box.cfg.read_only'), true)
+        t.assert_equals(B2:eval('return _G.test_failover.promote_calls'), 0)
+    end)
+    B2:exec(function()
+        _G.test_failover.restore_activation()
+        _G.test_failover.restore_activation = nil
+    end)
+    t.assert(ok, err)
+
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), true)
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+    t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
+add('test_activation_rejects_expelled_appointment', function(g)
+    B2:exec(function()
+        local session = require('cartridge.vars').new('cartridge.failover').client:get_session()
+        local activate, get_appointment = session.activate, session.get_appointment
+        local restored = false
+        _G.test_failover.expel_checks = 0
+        session.activate = function(self, ...)
+            local ok, err = activate(self, ...)
+            if ok and not restored then
+                self.activate = activate
+                self.get_appointment = function(self, ...)
+                    local appointment, err = get_appointment(self, ...)
+                    if appointment ~= nil and not restored then
+                        appointment.expelled = true
+                        _G.test_failover.expel_checks = _G.test_failover.expel_checks + 1
+                    end
+                    return appointment, err
+                end
+            end
+            return ok, err
+        end
+        _G.test_failover.restore_activation = function()
+            restored = true
+            session.activate = activate
+            session.get_appointment = get_appointment
+            _G.test_failover.expel_checks = nil
+        end
+    end)
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        helpers.retrying({timeout = 15}, function()
+            -- The first read rejects completion, the second rejects a retry.
+            t.assert(B2:eval('return _G.test_failover.expel_checks >= 2'))
+        end)
+        t.assert_equals(B2:eval('return box.cfg.read_only'), true)
+        t.assert_equals(B2:eval(q_is_vclockkeeper), false)
+    end)
+    B2:exec(function()
+        _G.test_failover.restore_activation()
+        _G.test_failover.restore_activation = nil
+    end)
+    t.assert(ok, err)
+    helpers.retrying({timeout = 15}, function()
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+    g.client:drop_session()
+    g.session = g.client:get_session()
+    t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
+register_test(manual_groups, 'test_activation_rechecks_reappointed_leader', function(g)
+    B2:exec(function()
+        local session = require('cartridge.vars').new('cartridge.failover').client:get_session()
+        local activate = session.activate
+        session.activate = function(self, rs, instance, appointment, vclock)
+            assert(box.cfg.read_only)
+            local ok, err = activate(self, rs, instance, appointment, vclock)
+            if ok then
+                _G.test_failover.activated_revision = appointment.revision
+            end
+            return ok, err
+        end
+
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            promote()
+            local synchro = box.info.synchro
+            rawset(synchro.queue, 'term', 0)
+            rawset(box.info, 'synchro', synchro)
+        end)
+        _G.test_failover.restore_activation = function()
+            session.activate = activate
+            rawset(box.ctl, 'promote', promote)
+            rawset(box.info, 'synchro', nil)
+            _G.test_failover.activated_revision = nil
+        end
+    end)
+
+    local ok, err = pcall(function()
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        local first = t.assert(g.session:get_appointment(uB))
+        helpers.retrying({}, function()
+            t.assert(B2:eval([[return rawget(box.info, 'synchro') ~= nil]]))
+            t.assert_equals(B2:eval('return _G.test_failover.activated_revision'), first.revision)
+        end)
+
+        -- Reappoint the same UUID while the queue is pending. The leader map
+        -- is unchanged, but the activation belongs to an obsolete revision.
+        t.assert(g.session:set_leaders({{uB, uB2}}))
+        local second = t.assert(g.session:get_appointment(uB))
+        t.assert_not_equals(second.revision, first.revision)
+        B2:exec(function() rawset(box.info, 'synchro', nil) end)
+
+        helpers.retrying({}, function()
+            t.assert_equals(B2:eval(q_readonliness), false)
+            t.assert_equals(B2:eval('return _G.test_failover.activated_revision'), second.revision)
+        end)
+    end)
+    B2:exec(function()
+        _G.test_failover.restore_activation()
+        _G.test_failover.restore_activation = nil
+    end)
+    t.assert(ok, err)
+
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
+register_test(manual_groups, 'test_failed_promotion_keeps_read_only', function(g)
+    B2:exec(function()
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            error('Promotion failed', 0)
+        end)
+    end)
+    t.assert(g.session:set_leaders({{uB, uB2}}))
+
+    helpers.retrying({}, function()
+        t.assert_equals(g.session:get_vclockkeeper(uB).instance_uuid, uB2)
+        t.assert_equals(B2:eval(q_is_vclockkeeper), false)
+    end)
+    t.assert_equals(B2:eval('return box.cfg.read_only'), true)
+    B2:call('box.ctl.promote')
+    t.assert_equals(B2:eval(q_readonliness), true)
+
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
+register_test(manual_groups, 'test_promotion_retries_after_quorum_loss', function(g)
+    B2:exec(function()
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            box.error(box.error.NO_ELECTION_QUORUM, 1, 2)
+        end)
+    end)
+
+    t.assert(g.session:set_leaders({{uB, uB2}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), true)
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+end)
+
+register_test(manual_groups, 'test_single_instance_promotion_retries_after_quorum_loss', function(g)
+    t.assert(g.session:set_leaders({{uA, 'nobody'}}))
+    helpers.retrying({}, function()
+        t.assert_equals(A1:eval(q_leadership, {uA}), 'nobody')
+        t.assert_equals(A1:eval(q_readonliness), true)
+    end)
+
+    A1:exec(function()
+        local vars = require('cartridge.vars').new('cartridge.failover')
+        assert(not vars.consistency_needed)
+        box.ctl.demote()
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            assert(next(vars.activations) == nil)
+            _G.test_failover.single_promotion_failed = true
+            box.error(box.error.NO_ELECTION_QUORUM, 1, 2)
+        end)
+    end)
+
+    t.assert(g.session:set_leaders({{uA, uA1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(A1:eval('return _G.test_failover.single_promotion_failed'), true)
+        t.assert_equals(A1:eval(q_readonliness), false)
+    end)
+    A1:exec(function() _G.test_failover.single_promotion_failed = nil end)
+end)
+
 add('test_vclockkeeper_caching', function(g)
     -- Scenario:
     -- 1. B1 is a vclockkeeper
@@ -598,8 +1089,8 @@ add('test_vclockkeeper_caching', function(g)
 
     B1:eval([[
         local vars = require('cartridge.vars').new('cartridge.failover')
-        _get_vclockkeeper_backup = vars.client.session.get_vclockkeeper
-        vars.client.session.get_vclockkeeper = function()
+        _get_appointment_backup = vars.client.session.get_appointment
+        vars.client.session.get_appointment = function()
             error('Banned', 0)
         end
     ]])
@@ -630,7 +1121,7 @@ add('test_vclockkeeper_caching', function(g)
     -- Revert all hacks in fixtures
     B1:eval([[
         local vars = require('cartridge.vars').new('cartridge.failover')
-        vars.client.session.get_vclockkeeper = _get_vclockkeeper_backup
+        vars.client.session.get_appointment = _get_appointment_backup
     ]])
 end)
 
@@ -641,6 +1132,121 @@ local function transform_vclock(vclock)
     end
     return vclock_data
 end
+
+local function assert_vclock_le(lhs, rhs)
+    for id, lsn in pairs(lhs) do
+        if id ~= 0 then
+            t.assert_le(lsn, rhs[id] or 0)
+        end
+    end
+end
+
+local function test_empty_provider_keeps_current_leader(g)
+    -- B2 is the current leader, despite B1 being first in topology.
+    t.assert(g.session:set_leaders({{uB, uB2}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), true)
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+
+    g.client:drop_session()
+    g.state_provider:stop()
+    fio.rmtree(g.state_provider.workdir)
+    g.state_provider:start()
+    helpers.retrying({}, function()
+        g.state_provider:connect_net_box()
+    end)
+    g.session = g.client:get_session()
+    t.assert_equals(g.session:get_leaders(), {})
+
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval([[return require('cartridge.confapplier').get_state()]]),
+            'RolesConfigured')
+    end)
+    B1:exec(function()
+        local confapplier = require('cartridge.confapplier')
+        assert(confapplier.apply_config(confapplier.get_active_config()))
+    end)
+    t.assert_equals(B1:eval(q_leadership, {uB}), uB2)
+    t.assert_equals(B1:eval(q_readonliness), true)
+    t.assert_equals(B2:eval(q_readonliness), false)
+    t.assert_equals(g.session:get_vclockkeeper(uB), nil)
+
+    -- A recovered instance has no cached appointment. It must not create
+    -- a keeper merely because it is first in topology either.
+    g.client:drop_session()
+    B1:stop()
+    if g.with_vshard then
+        B1.env.TEST_VSHARD_RO_GUARD = '1'
+    end
+    B1:start()
+    B1.env.TEST_VSHARD_RO_GUARD = nil
+    g.session = g.client:get_session()
+    helpers.retrying({timeout = 15}, function()
+        t.assert_equals(B1:eval([[return require('cartridge.confapplier').get_state()]]),
+            'RolesConfigured')
+        t.assert_equals(B1:eval(q_readonliness), true)
+        t.assert_equals(B2:eval(q_readonliness), false)
+        t.assert_equals(g.session:get_vclockkeeper(uB), nil)
+    end)
+
+    if g.with_vshard then
+        local calls, opened = B1:eval('return _G.test_failover.vshard_cfg_calls, _G.test_failover.vshard_opened_rw')
+        t.assert_gt(calls, 0)
+        t.assert_equals(opened, false)
+    end
+
+    -- Restore the existing leader first, then use consistent switchover.
+    t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB2}}, true))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), true)
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+    t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_readonliness), false)
+        t.assert_equals(B2:eval(q_readonliness), true)
+    end)
+end
+add_without_manual('test_empty_provider_keeps_current_leader', test_empty_provider_keeps_current_leader)
+g_stateboard_vshard.test_empty_provider_keeps_current_leader = test_empty_provider_keeps_current_leader
+
+local function test_reapply_during_provider_outage(g)
+    helpers.retrying({}, function()
+        t.assert_equals(B1:eval(q_is_vclockkeeper), true)
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end)
+    g.client:drop_session()
+    g.state_provider:stop()
+    local ok, err = pcall(function()
+        B1:exec(function()
+            local confapplier = require('cartridge.confapplier')
+            assert(confapplier.wish_state('RolesConfigured') == 'RolesConfigured')
+            local mt = getmetatable(box.cfg)
+            local call = mt.__call
+            local closed = false
+            mt.__call = function(self, opts)
+                closed = closed or opts.read_only == true
+                return call(self, opts)
+            end
+            local ok, result, err = pcall(confapplier.apply_config, confapplier.get_active_config())
+            mt.__call = call
+            assert(ok and result, err or result)
+            assert(not closed, 'Reconfiguration closed an active writer')
+        end)
+        t.assert_equals(B1:eval(q_readonliness), false)
+        t.assert_equals(B2:eval(q_readonliness), true)
+    end)
+    g.state_provider:start()
+    helpers.retrying({}, function() g.state_provider:connect_net_box() end)
+    g.session = g.client:get_session()
+    t.assert(ok, err)
+end
+
+g_stateboard.test_reapply_during_provider_outage = test_reapply_during_provider_outage
+g_stateboard_vshard.test_reapply_during_provider_outage = test_reapply_during_provider_outage
 
 add('test_enabling', function(g)
     -- Scenario:
@@ -668,7 +1274,11 @@ add('test_enabling', function(g)
 
     -- Constituting oneself fails, but it remains writable
     t.assert_equals(B1:eval(q_leadership, {uB}), uB1)
-    t.assert_equals(B1:eval(q_readonliness), false)
+    local manual = B1:eval('return box.cfg.election_mode') == 'manual'
+    t.assert_equals(B1:eval('return box.cfg.read_only'), false)
+    if not manual then
+        t.assert_equals(B1:eval(q_readonliness), false)
+    end
     t.assert_equals(B1:eval(q_is_vclockkeeper), false)
     if helpers.tarantool_version_ge('2.10.0') then
         local issues = helpers.list_cluster_issues(A1)
@@ -714,6 +1324,7 @@ add('test_enabling', function(g)
     end
 
     -- Repair state provider (empty)
+    local before_recovery = B1:eval('return box.info.vclock')
     fio.rmtree(g.state_provider.workdir)
     g.state_provider:start()
     helpers.retrying({}, function()
@@ -739,7 +1350,11 @@ add('test_enabling', function(g)
         instance_uuid = uB1,
     })
 
-    t.assert_equals(vclock, transform_vclock(vclockkeeper_data.vclock))
+    -- Promotion can advance the local vclock after activate() persists it.
+    -- The persisted snapshot must not lose any replicated transactions.
+    local saved = transform_vclock(vclockkeeper_data.vclock)
+    assert_vclock_le(before_recovery, saved)
+    assert_vclock_le(saved, vclock)
 
     -- Enable coordinator
     A1:eval(
@@ -752,17 +1367,12 @@ add('test_enabling', function(g)
         t.assert_covers(g.session:get_leaders(), {[uB] = uB1})
     end)
 
-    local vclockkeeper_data = g.session:get_vclockkeeper(uB)
-    local vclock = B1:eval('return box.info.vclock')
-    t.assert_equals({
-        replicaset_uuid = vclockkeeper_data.replicaset_uuid,
-        instance_uuid = vclockkeeper_data.instance_uuid,
-    }, {
-        replicaset_uuid = uB,
-        instance_uuid = uB1,
-    })
-
-    t.assert_equals(vclock, transform_vclock(vclockkeeper_data.vclock))
+    local current_keeper = t.assert(g.session:get_vclockkeeper(uB))
+    t.assert_equals(current_keeper.instance_uuid, vclockkeeper_data.instance_uuid)
+    local current_vclock = transform_vclock(current_keeper.vclock)
+    for id, lsn in pairs(transform_vclock(vclockkeeper_data.vclock)) do
+        t.assert_ge(current_vclock[id] or 0, lsn)
+    end
     -- Everything is fine now
     helpers.retrying({}, function()
         t.assert_equals(B1:eval(q_leadership, {uB}), uB1)
@@ -781,8 +1391,40 @@ add('test_enabling', function(g)
     end)
 end)
 
+add('test_activation_rejects_replaced_appointment', function(g)
+    local session = g.session
+    local rs = helpers.uuid('c')
+    t.assert(session:set_leaders({{rs, 'a1'}}, true))
+    local appointment = t.assert(session:get_appointment(rs))
+
+    for _, leader in ipairs({'a2', 'a1'}) do
+        t.assert(session:set_leaders({{rs, leader}}))
+        local current = t.assert(session:get_appointment(rs))
+        t.assert_equals(current.keeper_revision, appointment.keeper_revision)
+
+        local ok, err = session:activate(rs, 'a1', appointment, {10})
+        t.assert_equals(ok, nil)
+        t.assert_equals(err.err, 'Appointment changed')
+    end
+    t.assert(session:reconcile_appointments({}, {a1 = true}))
+end)
+
 add('test_api', function(g)
-   -- Enable coordinator
+    local function wait_for_coordinator()
+        helpers.retrying({}, function()
+            t.assert(A1:exec(function()
+                local client = require('cartridge.vars').new('cartridge.roles.coordinator').client
+                local session = client and client.session
+                return session ~= nil and session.ctx ~= nil and session:is_locked()
+            end))
+        end)
+    end
+
+    -- Keep the target read-only until a forced promotion commits.
+    t.assert(g.session:set_leaders({{uB, 'nobody'}}, true))
+    t.assert(g.session:set_leaders({{uB, uB1}}))
+
+    -- Enable coordinator
     g.client:drop_session()
     g.session = g.client:get_session()
     t.assert_equals(g.session:get_coordinator(), box.NULL)
@@ -795,9 +1437,7 @@ add('test_api', function(g)
         [[require("cartridge").admin_edit_topology(...)]],
         {{replicasets = {{uuid = uA, roles = {'failover-coordinator'}}}}}
     )
-    helpers.retrying({}, function()
-        t.assert_covers(g.session:get_coordinator(), {uuid = uA1})
-    end)
+    wait_for_coordinator()
 
     local query = [[
         mutation(
@@ -814,19 +1454,19 @@ add('test_api', function(g)
         }
     }]]
 
-    -- Disrupt successfull switchover
-    t.assert(g.session:set_vclockkeeper(uB, 'nobody'))
-
-    -- Hack set_vclockkeeper (inconcistency forcing) to fail
     A1:eval([[
-        local vars = require('cartridge.vars').new('cartridge.failover')
-        vars.client.session.set_vclockkeeper = function()
+        local vars = require('cartridge.vars').new('cartridge.roles.coordinator')
+        local session = vars.client.session
+        local set_leaders = session.set_leaders
+        session.set_leaders = function(self, _, force)
+            self.set_leaders = set_leaders
+            assert(force)
             return nil, require('errors').new('ArtificialError', 'Boo')
         end
     ]])
     helpers.retrying({}, function()
         t.assert_error_msg_equals(
-            "Promotion succeeded, but inconsistency wasn't forced: Boo",
+            '"localhost:13301": Boo',
             A1.graphql, A1, {
                 query = query,
                 variables = {
@@ -838,7 +1478,24 @@ add('test_api', function(g)
         )
     end)
 
-    -- Check intermediate state: B2 is a leader, but can't sync up
+    t.assert_equals(g.session:get_leaders()[uB], uB1)
+    t.assert_equals(g.session:get_vclockkeeper(uB).instance_uuid, 'nobody')
+    t.assert_equals(B2:eval(q_readonliness), true)
+
+    wait_for_coordinator()
+
+    -- Consistent promotion fails because the keeper is still "nobody"
+    t.assert_error_msg_equals(
+        '"localhost:13303": timed out',
+        A1.graphql, A1, {
+            query = query,
+            variables = {
+                replicaset_uuid = uB,
+                instance_uuid = uB2,
+            },
+        }
+    )
+
     helpers.retrying({}, function()
         t.assert_equals(B2:eval(q_leadership, {uB}), uB2)
     end)
@@ -855,27 +1512,9 @@ add('test_api', function(g)
         }}
     )
 
-    -- Revert the hack
-    A1:eval([[
-        local vars = require('cartridge.vars').new('cartridge.failover')
-        vars.client:drop_session()
-        vars.client:get_session()
-    ]])
-
-    -- Consistent promotion fails because the keeper is still "nobody"
-    t.assert_error_msg_equals(
-        '"localhost:13303": timed out',
-        A1.graphql, A1, {
-            query = query,
-            variables = {
-                replicaset_uuid = uB,
-                instance_uuid = uB2,
-            },
-        }
-    )
-
     -- Now force inconsistency
     helpers.unprotect(B2)
+    local before_promotion = B2:eval('return box.info.vclock')
     helpers.retrying({}, function()
         local resp = A1:graphql({
             query = query,
@@ -892,30 +1531,12 @@ add('test_api', function(g)
         t.assert_equals(B2:eval(q_is_vclockkeeper), true)
     end)
     t.assert_equals(helpers.list_cluster_issues(A1), {})
-    local vclockkeeper_data = g.session:get_vclockkeeper(uB)
-    if helpers.tarantool_version_ge('2.6.1') then
-        -- box.ctl.promote makes a transaction in Tarantool
-        -- after switchover and promote call, there will be
-        -- additional transactions in Tarantool, so we need to
-        -- add 1 to vclock here.
-        --
-        -- State provider persists vclock before box.ctl.promote().
-        -- In manual election mode it may contain only replicated LSNs:
-        -- if there were no local changes yet, component 0 is absent and
-        -- B2's own component may also be absent. Promote creates one local
-        -- transaction and one transaction on B2, so missing components
-        -- should be normalized to 1 before comparing with box.info.vclock.
-
-        vclockkeeper_data.vclock = transform_vclock(vclockkeeper_data.vclock)
-        vclockkeeper_data.vclock[0] = vclockkeeper_data.vclock[0] and vclockkeeper_data.vclock[0] + 1 or 1
-        vclockkeeper_data.vclock[2] = vclockkeeper_data.vclock[2] and vclockkeeper_data.vclock[2] + 1 or 1
-    end
-
-    t.assert_equals({
-        replicaset_uuid = uB,
-        instance_uuid = uB2,
-        vclock = B2:eval('return box.info.vclock'),
-    }, vclockkeeper_data)
+    local keeper = t.assert(g.session:get_vclockkeeper(uB))
+    t.assert_equals(keeper.replicaset_uuid, uB)
+    t.assert_equals(keeper.instance_uuid, uB2)
+    local saved = transform_vclock(keeper.vclock)
+    assert_vclock_le(before_promotion, saved)
+    assert_vclock_le(saved, B2:eval('return box.info.vclock'))
 
     -- Revert all hacks in fixtures
     helpers.retrying({}, function()
