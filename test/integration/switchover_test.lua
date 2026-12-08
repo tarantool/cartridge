@@ -179,7 +179,9 @@ end
 
 local function before_each(g)
     g.session = g.client:get_session()
-    t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    helpers.retrying({}, function()
+        t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
+    end)
     t.assert(g.session:set_vclockkeeper(uA, uA1))
     t.assert(g.session:set_vclockkeeper(uB, uB1))
     t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}))
@@ -193,6 +195,7 @@ local function after_each(g)
     for _, srv in pairs(g.cluster.servers) do
         srv.process:kill('CONT')
     end
+    g.client:drop_session()
 end
 
 local regular_groups = {g_stateboard, g_etcd2}

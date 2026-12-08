@@ -115,10 +115,10 @@ local function before_each(g)
     end)
 end
 
-g_etcd2.before_each = before_each
-g_stateboard.before_each = before_each
-g_manual_etcd2.before_each = before_each
-g_manual_stateboard.before_each = before_each
+g_etcd2.before_each(before_each)
+g_stateboard.before_each(before_each)
+g_manual_etcd2.before_each(before_each)
+g_manual_stateboard.before_each(before_each)
 
 local function find_alias_by_uuid(uuid)
     return ({

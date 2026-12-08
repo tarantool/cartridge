@@ -290,6 +290,20 @@ function g.test_client_drop_session()
     t.assert_is_not(client:get_session(), session)
 end
 
+function g.test_stale_session_drop()
+    local c1 = create_client():get_session()
+    local c2 = create_client():get_session()
+    local next_coordinator = {uuid = uuid.str(), uri = 'localhost:11'}
+
+    t.assert(c1:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    t.assert(c2.connection:request('DELETE', '/lock'))
+    t.assert(c2:acquire_lock(next_coordinator))
+
+    t.assert(c1:drop())
+    t.assert_equals(c2:get_coordinator(), next_coordinator)
+    t.assert(c2:acquire_lock(next_coordinator))
+end
+
 function g.test_outage()
     -- Test case:
     -- 1. Coordinator C1 acquires a lock and freezes;
@@ -544,39 +558,29 @@ end
 
 
 function g.test_promote_after_close()
-    local non_existent_uri = 'http://127.0.0.1:14002'
     local client = etcd2_client.new({
         prefix = 'etcd2_client_test',
         lock_delay = g.lock_delay,
-        -- here we should have two endpoints, the first one
-        -- is not available, so we request the next one
-        endpoints = {non_existent_uri, URI},
+        endpoints = {g.etcd_b.client_url, URI},
         username = '',
         password = '',
         request_timeout = 1,
     })
-    local session = client:get_session()
+    local connection = client:get_session().connection
+    t.assert(connection:request('PUT', '/lock', {value = true}))
+    t.assert_equals(#connection.endpoints, 2)
 
-    session.connection:request('PUT', '/lock', {value = true})
-
-    local httpc = package.loaded['http.client']
     local old_request = httpc.request
-    rawset(package.loaded['http.client'], 'request', function(method, url, ...)
-        if url == non_existent_uri .. '/v2/keys/etcd2_client_test/lock' then
-            table.clear(session.connection.endpoints)
-            return {reason = 'Artificial error'}
-        end
-        return old_request(method, url, ...)
-
+    rawset(httpc, 'request', function()
+        connection:close()
+        return {reason = 'Artificial error'}
     end)
+    local ok, response, err = pcall(connection.request, connection, 'GET', '/lock')
+    rawset(httpc, 'request', old_request)
 
-    -- previously here was error 'attempt to concatenate a nil value'
-    local ok, err = session.connection:request('GET', '/lock')
-    t.xfail_if(ok, 'Right order')
-    t.assert_equals(ok, nil)
+    t.assert(ok, response)
+    t.assert_equals(response, nil)
     t.assert_str_contains(err.err, 'Artificial error')
-
-    rawset(package.loaded['http.client'], 'request', old_request)
 end
 
 function g.test_get_request_with_implicit_quorum()
