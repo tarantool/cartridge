@@ -252,6 +252,13 @@ jobs:
 
       - run: echo "ETCD_PATH=etcd-${{ matrix.etcd }}/etcd" >> $GITHUB_ENV
 
+      - name: Install etcd-client
+        if: startsWith(matrix.etcd, 'v3.')
+        run: |
+          source tarantool-enterprise/env.sh
+          tt rocks install etcd-client --only-server="$TT_CLI_REPO_ROCKS"
+          echo "ETCD3_PATH=$ETCD_PATH" >> "$GITHUB_ENV"
+
       # Setup luatest
       - name: 'Install luatest'
         run: |
