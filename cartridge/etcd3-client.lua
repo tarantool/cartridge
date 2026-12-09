@@ -502,8 +502,11 @@ local client_mt = {
 }
 
 local function is_available()
-    local ok = pcall(require, 'etcd-client')
-    return ok
+    local ok, driver = pcall(require, 'etcd-client')
+    if not ok then
+        return false, driver
+    end
+    return true
 end
 
 local function new(cfg)

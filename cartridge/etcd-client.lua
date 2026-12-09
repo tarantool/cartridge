@@ -56,7 +56,20 @@ local function detect_client(cfg)
         return nil, ClientError:new('Unsupported etcd major version %d', major)
     end
 
-    return providers.etcd3.new(cfg)
+    local available, rock_err = providers.etcd3.is_available()
+    if available then
+        return providers.etcd3.new(cfg)
+    end
+
+    local client = providers.etcd2.new(cfg)
+    local ok, err = ClientError:pcall(client.check_quorum, client)
+    if ok then
+        return client
+    end
+    client:drop_session()
+    return nil, ClientError:new(
+        'etcd3 requires the etcd-client rock: %s. etcd2 API check failed: %s', rock_err, err
+    )
 end
 
 -- Existing clusters pass the state provider stored in their topology.
