@@ -8,21 +8,21 @@ local fiber = require('fiber')
 local etcd2 = require('cartridge.etcd2')
 local httpc = require('http.client')
 local digest = require('digest')
-local etcd2_client = require('cartridge.etcd2-client')
+local etcd_client = require('cartridge.etcd-client')
 
 local helpers = require('test.helper')
 
 local URI = 'http://127.0.0.1:14001'
 
 local function create_client(username, password)
-    return etcd2_client.new({
+    return assert(etcd_client.new({
         prefix = 'etcd2_client_test',
         lock_delay = g.lock_delay,
         endpoints = {URI},
         username = username or '',
         password = password or '',
         request_timeout = 1,
-    })
+    }, 'etcd2'))
 end
 
 g.before_each(function()
@@ -558,14 +558,14 @@ end
 
 
 function g.test_promote_after_close()
-    local client = etcd2_client.new({
+    local client = assert(etcd_client.new({
         prefix = 'etcd2_client_test',
         lock_delay = g.lock_delay,
         endpoints = {g.etcd_b.client_url, URI},
         username = '',
         password = '',
         request_timeout = 1,
-    })
+    }, 'etcd2'))
     local connection = client:get_session().connection
     t.assert(connection:request('PUT', '/lock', {value = true}))
     t.assert_equals(#connection.endpoints, 2)

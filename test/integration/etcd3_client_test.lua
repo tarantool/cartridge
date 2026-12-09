@@ -3,7 +3,7 @@ local fiber = require('fiber')
 local fio = require('fio')
 local json = require('json')
 
-local etcd3_client = require('cartridge.etcd3-client')
+local etcd_client = require('cartridge.etcd-client')
 local helpers = require('test.helper')
 
 local g = t.group('etcd3_client')
@@ -11,7 +11,7 @@ local URI = 'http://127.0.0.1:14081'
 local PREFIX = '/cartridge-etcd3'
 
 local function new_client(g, lock_delay)
-    local client = assert(etcd3_client.new({
+    local client = assert(etcd_client.new({
         prefix = PREFIX,
         lock_delay = lock_delay or 10,
         endpoints = {URI},
