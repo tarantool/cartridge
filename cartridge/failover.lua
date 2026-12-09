@@ -40,7 +40,7 @@ local topology = require('cartridge.topology')
 local service_registry = require('cartridge.service-registry')
 local cluster_cookie = require('cartridge.cluster-cookie')
 local stateboard_client = require('cartridge.stateboard-client')
-local etcd2_client = require('cartridge.etcd2-client')
+local etcd_client = require('cartridge.etcd-client')
 local raft_failover = require('cartridge.failover.raft')
 local leader_autoreturn = require('cartridge.failover.leader_autoreturn')
 local manual_election_mode = require('cartridge.failover.manual_election_mode')
@@ -1005,14 +1005,14 @@ local function cfg(clusterwide_config, opts)
             )
         elseif failover_cfg.state_provider == 'etcd2' then
             local params = assert(failover_cfg.etcd2_params)
-            vars.client = etcd2_client.new({
+            vars.client = assert(etcd_client.new({
                 endpoints = params.endpoints,
                 prefix = params.prefix,
                 username = params.username,
                 password = params.password,
                 lock_delay = params.lock_delay,
                 request_timeout = vars.options.NETBOX_CALL_TIMEOUT,
-            })
+            }, failover_cfg.state_provider))
 
             log.info(
                 'Stateful failover enabled with etcd-v2 at %s',

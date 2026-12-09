@@ -9,7 +9,7 @@ local utils = require('cartridge.utils')
 local topology = require('cartridge.topology')
 local confapplier = require('cartridge.confapplier')
 local stateboard_client = require('cartridge.stateboard-client')
-local etcd2_client = require('cartridge.etcd2-client')
+local etcd_client = require('cartridge.etcd-client')
 
 local AppointmentError = errors.new_class('AppointmentError')
 local CoordinatorError = errors.new_class('CoordinatorError')
@@ -390,11 +390,11 @@ local function apply_config(conf, _)
         }
 
         if vars.client == nil
-        or vars.client.state_provider ~= 'etcd2'
+        or vars.client.state_provider ~= failover_cfg.state_provider
         or not utils.deepcmp(vars.client.cfg, client_cfg)
         then
             stop()
-            vars.client = etcd2_client.new(client_cfg)
+            vars.client = assert(etcd_client.new(client_cfg, failover_cfg.state_provider))
         end
     else
         local err = string.format(
