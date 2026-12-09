@@ -207,7 +207,11 @@ jobs:
           "gc64-2.11.11-0-r713",
           "nogc64-2.11.11-0-r713",
           ]
-        etcd: ['v2.3.8', 'v3.5.0']
+        etcd: ['v2.3.8', 'v3.5.0', 'v3.7.4']
+        include:
+          # etcd 3.7 needs a separate binary for tests of the v2 API.
+          - etcd: 'v3.7.4'
+            etcd2: 'v2.3.8'
       fail-fast: false
     steps:
       - uses: actions/setup-python@v5
@@ -250,14 +254,22 @@ jobs:
           version: '${{ matrix.etcd }}'
           install-prefix: etcd-${{ matrix.etcd }}
 
-      - run: echo "ETCD_PATH=etcd-${{ matrix.etcd }}/etcd" >> $GITHUB_ENV
+      - name: Set up etcd for the v2 API tests
+        if: matrix.etcd2
+        uses: tarantool/actions/setup-etcd@master
+        with:
+          version: ${{ matrix.etcd2 }}
+          install-prefix: etcd-${{ matrix.etcd2 }}
+
+      # Each setup-etcd invocation exports its install directory as ETCD_PATH.
+      - run: echo "ETCD_PATH=etcd-${{ matrix.etcd2 || matrix.etcd }}/etcd" >> "$GITHUB_ENV"
 
       - name: Install etcd-client
         if: startsWith(matrix.etcd, 'v3.')
         run: |
           source tarantool-enterprise/env.sh
           tt rocks install etcd-client --only-server="$TT_CLI_REPO_ROCKS"
-          echo "ETCD3_PATH=$ETCD_PATH" >> "$GITHUB_ENV"
+          echo "ETCD3_PATH=etcd-${{ matrix.etcd }}/etcd" >> "$GITHUB_ENV"
 
       # Setup luatest
       - name: 'Install luatest'
