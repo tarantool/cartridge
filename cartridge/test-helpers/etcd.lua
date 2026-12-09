@@ -14,6 +14,7 @@ local Process = require('luatest.process')
 local Etcd = {
     workdir = nil,
     etcd_path = nil,
+    api_version = 2,
     name = 'default',
     peer_url = 'http://127.0.0.1:17001',
     client_url = 'http://127.0.0.1:14001',
@@ -32,6 +33,7 @@ end
 -- @string object.name Human-readable node name.
 -- @string object.workdir Path to the data directory.
 -- @string object.etcd_path Path to the etcd executable.
+-- @int[opt=2] object.api_version API version to check for readiness.
 -- @string object.peer_url URL to listen on for peer traffic.
 -- @string object.client_url URL to listen on for client traffic.
 -- @tab[opt] object.env Environment variables passed to the process.
@@ -42,6 +44,7 @@ function Etcd:new(object)
         name = '?string',
         workdir = 'string',
         etcd_path = 'string',
+        api_version = '?number',
         peer_url = '?string',
         client_url = '?string',
         args = '?table',
@@ -53,6 +56,12 @@ function Etcd:new(object)
 end
 
 function Etcd:initialize()
+    if self.api_version == 3 then
+        self.env = fun.chain({
+            ETCD_INITIAL_ADVERTISE_PEER_URLS = self.peer_url,
+            ETCD_INITIAL_CLUSTER = self.name .. '=' .. self.peer_url,
+        }, self.env):tomap()
+    end
     self.env = fun.chain({
         ETCD_NAME = self.name,
         ETCD_DATA_DIR = self.workdir,
@@ -75,7 +84,7 @@ function Etcd:start()
 
     log.debug(table.concat(log_cmd, ' '))
 
-    if self.etcd_path:match('v3') then
+    if self.api_version == 2 and self.etcd_path:match('v3') then
         self.env['ETCD_ENABLE_V2'] = 'true'
     end
 
@@ -84,10 +93,24 @@ function Etcd:start()
     })
     log.debug('Started server PID: ' .. self.process.pid)
 
-    luatest.helpers.retrying({}, function()
-        local resp = httpc.put(self.client_url .. '/v2/keys/hello?value=world')
-        luatest.assert(resp.status == 200, resp.body)
-    end)
+    if self.api_version == 3 then
+        local client = require('etcd-client').new({
+            endpoints = {self.client_url},
+            http_client = {request = {timeout = 1}},
+        })
+        local ok, err = pcall(luatest.helpers.retrying, {timeout = 10}, function()
+            client:range('/health')
+        end)
+        client:close(0)
+        if not ok then
+            error(err)
+        end
+    else
+        luatest.helpers.retrying({}, function()
+            local resp = httpc.put(self.client_url .. '/v2/keys/hello?value=world')
+            luatest.assert(resp.status == 200, resp.body)
+        end)
+    end
 
     log.info(httpc.get(self.client_url .. '/version').body)
 end
