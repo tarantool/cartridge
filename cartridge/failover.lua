@@ -282,7 +282,7 @@ local function accept_appointments(appointments)
         changed = true
 
         local replicaset_alias = _get_replicaset_alias_by_replicaset_uuid(replicaset_uuid)
-        log.info('Replicaset %s%s%s: new leader %s, previous leader %s',
+        log.warn('Replicaset %s%s%s: new leader %s, previous leader %s',
             replicaset_uuid,
             replicaset_alias ~= nil and '(' .. replicaset_alias .. ')' or '',
             replicaset_uuid == vars.replicaset_uuid and ' (me)' or '',
@@ -471,7 +471,7 @@ local function synchro_promote()
             return
         end
 
-        log.info('Attempting box.ctl.promote()')
+        log.warn('Attempting box.ctl.promote()')
 
         ok, err = pcall(box.ctl.promote)
         -- Retry only if interfering promote happened
@@ -511,7 +511,7 @@ local function synchro_demote()
     and box_info.synchro.queue.owner ~= 0
     and box_info.synchro.queue.owner == box_info.id
     and box.ctl.demote ~= nil then
-        log.info('Attempting box.ctl.demote()')
+        log.warn('Attempting box.ctl.demote()')
 
         local ok, err = pcall(box.ctl.demote)
         if ok ~= true then
