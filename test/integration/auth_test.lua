@@ -741,6 +741,73 @@ function g.test_cookie_renew()
     t.assert_not_equals(resp.cookies['lsid'][1], lsid)
 end
 
+function g.test_cookie_clock_skew()
+    local master = g.cluster:server('master')
+    local replica = g.cluster:server('replica')
+    local username = 'ClockSkew'
+    local password = 'Cobalt Blue'
+    _add_user(master, username, password)
+
+    local function set_params(params)
+        master:eval([[assert(require('cartridge.auth').set_params(...))]], {params})
+    end
+    local original_params = master:eval([[return require('cartridge.auth').get_params()]])
+    local ok, err = pcall(function()
+        set_params({enabled = true, cookie_max_age = 60, cookie_renew_age = 60})
+        local resp = _login(master, username, password)
+        t.assert_equals(resp.status, 200)
+        t.assert_not_equals(resp.cookies['lsid'], nil)
+        local lsid = resp.cookies['lsid'][1]
+        local raw = lsid:match('^"(.*)"$') or lsid
+        local msgpack = require('msgpack')
+        local cookie = msgpack.decode(digest.base64_decode(raw))
+        local issued_at = tonumber(cookie.ts)
+
+        local function authorize(value, age)
+            return replica:eval([[
+                local raw, now = ...
+                local auth = require('cartridge.auth')
+                local fiber = require('fiber')
+                local time = fiber.time
+                fiber.time = function() return now end
+                local ok, granted = pcall(auth.authorize_request, {
+                    headers = {},
+                    cookie = function() return raw end,
+                })
+                fiber.time = time
+                assert(ok, granted)
+                return granted
+            ]], {value, issued_at + age})
+        end
+
+        -- Freeze the validating instance's clock relative to the signed
+        -- timestamp so the boundary checks do not depend on RPC latency.
+        for _, age in ipairs({-5, -2, -0.9, 0, 0.9, 59.5}) do
+            t.assert_equals(authorize(raw, age), true, tostring(age))
+        end
+        for _, age in ipairs({-5.001, 60, 60.001}) do
+            t.assert_equals(authorize(raw, age), false, tostring(age))
+        end
+
+        cookie.hmac = 'invalid'
+        local invalid = digest.base64_encode(msgpack.encode(cookie),
+            {nopad = true, nowrap = true, urlsafe = true})
+        t.assert_equals(authorize(invalid, -0.9), false)
+
+        set_params({cookie_max_age = 0})
+        t.assert_equals(authorize(raw, -0.9), false)
+        t.assert_equals(authorize(raw, 0), false)
+
+        set_params({cookie_max_age = 60})
+        _edit_user(master, username, 'New Cobalt Blue')
+        t.assert_equals(authorize(raw, -0.9), false)
+    end)
+    set_params(original_params)
+    if not ok then
+        error(err, 0)
+    end
+end
+
 function g.test_cookie_expiry()
     set_auth_enabled_internal(g.cluster, false)
     local server = g.cluster:server('master')

@@ -29,6 +29,7 @@ vars:new('disable_errstack', false)
 
 local DEFAULT_COOKIE_MAX_AGE = 3600*24*30 -- in seconds
 local DEFAULT_COOKIE_RENEW_AGE = 3600*24 -- in seconds
+local COOKIE_CLOCK_SKEW = 5 -- in seconds
 
 local e_check_cookie = errors.new_class('Checking cookie failed')
 local e_check_header = errors.new_class('Checking auth headers failed')
@@ -227,7 +228,7 @@ local function get_cookie_uid(raw)
     end
 
     local diff = fiber.time() - cookie.ts
-    if diff <= 0 or diff >= get_params().cookie_max_age then
+    if diff < -COOKIE_CLOCK_SKEW or math.max(diff, 0) >= get_params().cookie_max_age then
         return nil
     end
 
