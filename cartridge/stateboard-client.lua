@@ -64,15 +64,16 @@ local function delete_replicasets(session, replicasets)
     checks('stateboard_session', 'table')
     assert(session.connection ~= nil)
 
-    local ok, err = errors.netbox_call(session.connection,
+    local _, err = errors.netbox_call(session.connection,
         'delete_replicasets', {replicasets},
         {timeout = session.call_timeout}
     )
 
-    if ok == nil then
+    if err ~= nil then
         return nil, SessionError:new(err)
     end
-    return ok
+    -- Older Stateboard servers return no value on success.
+    return true
 end
 
 local function get_leaders(session)
