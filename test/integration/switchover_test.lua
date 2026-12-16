@@ -1097,6 +1097,26 @@ register_test(manual_groups, 'test_promotion_retries_after_quorum_loss', functio
     end)
 end)
 
+register_test(manual_groups, 'test_promotion_retries_after_interference', function(g)
+    B2:exec(function()
+        local promote = box.ctl.promote
+        local attempts = 0
+        rawset(box.ctl, 'promote', function()
+            attempts = attempts + 1
+            if attempts <= 3 then
+                box.error(box.error.INTERFERING_PROMOTE, 1)
+            end
+            rawset(box.ctl, 'promote', promote)
+            return promote()
+        end)
+    end)
+
+    t.assert(g.session:set_leaders({{uB, uB2}}))
+    helpers.retrying({timeout = 15}, function()
+        t.assert_equals(B2:eval(q_readonliness), false)
+    end)
+end)
+
 register_test(manual_groups, 'test_single_instance_promotion_retries_after_quorum_loss', function(g)
     t.assert(g.session:set_leaders({{uA, 'nobody'}}))
     helpers.retrying({}, function()
@@ -1111,7 +1131,7 @@ register_test(manual_groups, 'test_single_instance_promotion_retries_after_quoru
         local promote = box.ctl.promote
         rawset(box.ctl, 'promote', function()
             rawset(box.ctl, 'promote', promote)
-            assert(next(vars.activations) == nil)
+            assert(vars.activation_fiber_id == nil)
             _G.test_failover.single_promotion_failed = true
             box.error(box.error.NO_ELECTION_QUORUM, 1, 2)
         end)

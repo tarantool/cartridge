@@ -70,8 +70,8 @@ vars:new('cookie_check_err', nil)
 vars:new('enable_synchro_mode', false)
 vars:new('disable_raft_on_small_clusters', true)
 vars:new('schedule', {})
--- Track RPCs that may already have committed, even if their fiber is cancelled.
-vars:new('activations', {})
+-- Keep the keeper's LSN private until the activation fiber finishes promotion.
+vars:new('activation_fiber_id')
 vars:new('activation_finished', fiber.cond())
 -- Also cover the interval between retries, when no activation RPC is in flight.
 vars:new('activation_pending', false)
@@ -106,24 +106,23 @@ vars:new('suppress_fiber', nil)
 
 
 local function clear_activation_marker()
-    local id = fiber.id()
-    if vars.activations[id] then
-        vars.activations[id] = nil
+    if vars.activation_fiber_id == fiber.id() then
+        vars.activation_fiber_id = nil
         vars.activation_finished:broadcast()
     end
 end
 
-local function set_activation_pending(pending)
-    if pending == vars.activation_pending then
+local function set_activation_pending(is_pending)
+    if is_pending == vars.activation_pending then
         return
     end
-    vars.activation_pending = pending
-    if not pending then
+    vars.activation_pending = is_pending
+    if not is_pending then
         vars.activation_finished:broadcast()
     end
 end
 
-local function reset_leadership_cache()
+local function reset_local_leadership_state()
     vars.cache.appointment_revision = nil
     vars.cache.is_vclockkeeper = false
     vars.cache.is_leader = false
@@ -131,7 +130,7 @@ local function reset_leadership_cache()
 end
 
 local function is_activation_in_progress()
-    return next(vars.activations) ~= nil or vars.activation_pending
+    return vars.activation_fiber_id ~= nil or vars.activation_pending
 end
 
 local function with_activation_cleanup(fn, ...)
@@ -379,7 +378,7 @@ local function accept_appointments(appointments, revisions)
             vars.cache.bootstrap_allowed = nil
         end
         if reactivation or (local_change and (vars.consistency_needed or vars.promote_for_leader_required)) then
-            reset_leadership_cache()
+            reset_local_leadership_state()
             set_activation_pending(true)
         end
         vars.cache.active_leaders = active_leaders
@@ -580,8 +579,8 @@ local function owns_appointment()
     local session = vars.client:get_session()
     local appointment, err = session:get_appointment(vars.replicaset_uuid)
     fiber.testcancel()
-    if err ~= nil or appointment == nil then
-        return nil
+    if appointment == nil then
+        return nil, err
     end
     if appointment.expelled or appointment.revision ~= vars.cache.appointment_revision
     or (appointment.revision ~= nil and appointment.instance_uuid ~= vars.instance_uuid) then
@@ -594,21 +593,26 @@ end
 -- Check before every potentially yielding promotion and again before RW.
 local function check_activation(active_leaders)
     if active_leaders ~= vars.cache.active_leaders then
-        return false
+        return false, 'appointment changed'
     end
     if vars.consistency_needed then
-        local owns = owns_appointment()
+        local owns, err = owns_appointment()
         if active_leaders ~= vars.cache.active_leaders then
-            return false
+            return false, 'appointment changed'
         end
-        if not owns then
-            if owns == false then
-                reset_leadership_cache()
-            end
-            return false
+        if owns == nil then
+            return false, ('cannot verify appointment (%s)'):format(err or 'state provider unavailable')
+        elseif owns == false then
+            reset_local_leadership_state()
+            return false, 'appointment or vclockkeeper changed'
         end
     end
-    return not vars.failover_paused and not vars.failover_suppressed
+    if vars.failover_paused then
+        return false, 'failover is paused'
+    elseif vars.failover_suppressed then
+        return false, 'failover is suppressed'
+    end
+    return true
 end
 
 local function synchro_promote(active_leaders)
@@ -618,16 +622,16 @@ local function synchro_promote(active_leaders)
         or vars.mode ~= 'stateful'
         or not vars.promote_for_leader_required
         or not vars.cache.is_leader
-        or vars.cache.active_leaders[vars.replicaset_uuid] ~= vars.instance_uuid
         or vars.failover_paused
         or vars.failover_suppressed
         or box.ctl.promote == nil
         then
-            return
+            return true
         end
 
-        if not check_activation(active_leaders) then
-            return nil, true
+        local ready, reason = check_activation(active_leaders)
+        if not ready then
+            return false, reason
         end
         log.info('Attempting box.ctl.promote()')
 
@@ -645,25 +649,23 @@ local function synchro_promote(active_leaders)
             local cancel_ok, cancel_err = pcall(fiber.testcancel)
             if cancel_ok ~= true then
                 log.error('Fiber was cancelled in synchro_promote')
-                return cancel_err
+                return nil, cancel_err
             end
         end
     end
 
     if ok ~= true then
         log.error('Failed to promote: %s', err or 'unknown')
-        return err
+        return nil, err
     end
 
-    ok, err = pcall(fiber.testcancel)
-    if ok ~= true then
-        log.error('Fiber was cancelled in synchro_promote')
-        return err
-    end
+    fiber.testcancel()
+    return true
 end
 
-local function is_election_quorum_error(err)
-    return err ~= nil and err.code ~= nil and err.code == box.error.NO_ELECTION_QUORUM
+local function is_retryable_election_error(err)
+    return err ~= nil and err.code ~= nil
+        and (err.code == box.error.NO_ELECTION_QUORUM or err.code == box.error.INTERFERING_PROMOTE)
 end
 
 local function is_synchro_queue_ready()
@@ -733,17 +735,18 @@ end
 -- Return false while activation is pending, or nil and an error on failure.
 local function prepare_writability(active_leaders, manual)
     local activating = (vars.consistency_needed or manual)
-        and (vars.activations[fiber.id()]
+        and (vars.activation_fiber_id == fiber.id()
             or vars.activation_pending
             or (vars.consistency_needed and box.cfg.read_only)
             or (manual and not is_synchro_queue_ready()))
 
     if activating then
-        if not set_read_only_for_activation(active_leaders)
-        or vars.failover_paused
-        or vars.failover_suppressed
-        then
-            return false
+        if not set_read_only_for_activation(active_leaders) then
+            return false, 'appointment changed'
+        elseif vars.failover_paused then
+            return false, 'failover is paused'
+        elseif vars.failover_suppressed then
+            return false, 'failover is suppressed'
         end
     end
 
@@ -756,35 +759,40 @@ local function prepare_writability(active_leaders, manual)
         promote = queue ~= nil and queue.owner ~= info.id
     end
     if promote and (not manual or box.info.election.state ~= 'leader') then
-        -- synchro_promote returns an error; pcall also handles cancellation.
-        local ok, err, pending = pcall(synchro_promote, active_leaders)
+        local ok, ready, reason = pcall(synchro_promote, active_leaders)
         if active_leaders ~= vars.cache.active_leaders then
-            return false
+            return false, 'appointment changed'
         end
-        if pending
+        if not ok then
+            ready, reason = nil, ready
+        end
+        if ready == false
         and (activating or not vars.cache.is_rw or box.cfg.read_only)
         then
             set_read_only_for_activation(active_leaders)
-            return false
+            return false, reason
         end
-        if not ok or err ~= nil then
-            reset_leadership_cache()
-            if not set_read_only_for_activation(active_leaders) or is_election_quorum_error(err) then
-                return false
+        if ready == nil then
+            reset_local_leadership_state()
+            if not set_read_only_for_activation(active_leaders) then
+                return false, 'appointment changed'
+            elseif is_retryable_election_error(reason) then
+                return false, tostring(reason)
             end
             set_activation_pending(false)
-            return nil, err
+            return nil, reason
         end
     end
 
     if activating then
         if manual and not is_synchro_queue_ready() then
-            return false
+            return false, 'waiting for the synchronous queue in the current term'
         end
-        if not check_activation(active_leaders)
-        or (manual and not is_synchro_queue_ready())
-        then
-            return false
+        local ready, reason = check_activation(active_leaders)
+        if not ready then
+            return false, reason
+        elseif manual and not is_synchro_queue_ready() then
+            return false, 'waiting for the synchronous queue in the current term'
         end
     end
 
@@ -793,7 +801,7 @@ end
 
 local function apply_writability(active_leaders)
     if active_leaders ~= vars.cache.active_leaders then
-        return nil, true
+        return false, 'appointment changed'
     end
 
     local appointed = active_leaders[vars.replicaset_uuid] == vars.instance_uuid
@@ -805,15 +813,13 @@ local function apply_writability(active_leaders)
 
     if vars.consistency_needed and appointed and not vars.cache.is_vclockkeeper then
         set_read_only_for_activation(active_leaders)
-        return nil, true
+        return false, 'waiting to become vclockkeeper'
     end
 
     if writable then
-        local ok, err = prepare_writability(active_leaders, manual)
-        if ok == false then
-            return nil, true
-        elseif ok == nil then
-            return err
+        local ready, reason = prepare_writability(active_leaders, manual)
+        if not ready then
+            return ready, reason
         end
     end
 
@@ -825,29 +831,30 @@ local function apply_writability(active_leaders)
         if writable then
             box.cfg({read_only = true})
         end
-        return nil, true
+        return false, 'appointment changed'
     end
     if not appointed then
         fencing_cancel()
         if active_leaders ~= vars.cache.active_leaders then
-            return nil, true
+            return false, 'appointment changed'
         end
         -- A retired RO keeper can hand out its LSN while waiting to step down.
         -- Its successor needs that LSN before it can take over the queue.
         set_activation_pending(false)
         if manual and demote_on_leadership_loss() then
-            return nil, true
+            return false, 'waiting for the old leader to step down'
         end
         if active_leaders ~= vars.cache.active_leaders then
-            return nil, true
+            return false, 'appointment changed'
         end
     elseif manual and writable and box.info.ro then
         set_activation_pending(true)
-        return nil, true
+        return false, 'Tarantool is still read-only after promotion'
     end
 
     set_activation_pending(false)
     clear_activation_marker()
+    return true
 end
 
 local function needs_activation(active_leaders)
@@ -860,7 +867,7 @@ local function read_appointment_for_activation(active_leaders)
         return nil, SwitchoverError:new('Appointment changed')
     end
     if not needs_activation(active_leaders) then
-        return true
+        return nil
     end
 
     local session = assert(vars.client):get_session()
@@ -887,9 +894,9 @@ local function prepare_oneself(active_leaders, activation, err)
     local topology_cfg = vars.clusterwide_config:get_readonly('topology')
 
     if active_leaders[vars.replicaset_uuid] ~= vars.instance_uuid then
-        reset_leadership_cache()
+        reset_local_leadership_state()
         vars.cache.is_rw = topology_cfg.replicasets[vars.replicaset_uuid].all_rw
-        return true
+        return nil
     end
 
     if not vars.consistency_needed then
@@ -897,21 +904,21 @@ local function prepare_oneself(active_leaders, activation, err)
         vars.cache.is_vclockkeeper = false
         vars.cache.is_leader = true
         vars.cache.is_rw = true
-        return true
+        return nil
     elseif vars.cache.is_vclockkeeper then
-        return true
+        return nil
     end
 
     if activation == nil then
-        return nil, err
-    elseif activation == true then
-        return nil, SwitchoverError:new('Appointment changed')
+        return nil, err or SwitchoverError:new('Appointment changed')
     end
     local appointment = activation.appointment
+    if appointment.expelled or appointment.revision ~= nil then
+        vars.cache.bootstrap_allowed = nil
+    end
     if appointment.expelled
     or (appointment.revision ~= nil and appointment.instance_uuid ~= vars.instance_uuid) then
-        vars.cache.bootstrap_allowed = nil
-        reset_leadership_cache()
+        reset_local_leadership_state()
         set_read_only_for_activation(active_leaders)
         return nil, SwitchoverError:new('Appointment changed')
     end
@@ -920,17 +927,15 @@ local function prepare_oneself(active_leaders, activation, err)
     if appointment.revision == nil then
         -- A recovered replica cannot infer leadership from an empty provider.
         if vclockkeeper == nil and not vars.cache.bootstrap_allowed then
-            reset_leadership_cache()
+            reset_local_leadership_state()
             set_read_only_for_activation(active_leaders)
             return nil, SwitchoverError:new('No appointment or bootstrap keeper')
         elseif vclockkeeper ~= nil and vclockkeeper.instance_uuid ~= vars.instance_uuid then
             vars.cache.bootstrap_allowed = nil
-            reset_leadership_cache()
+            reset_local_leadership_state()
             set_read_only_for_activation(active_leaders)
             return nil, SwitchoverError:new('Vclockkeeper changed between calls')
         end
-    else
-        vars.cache.bootstrap_allowed = nil
     end
     if not set_read_only_for_activation(active_leaders) then
         return nil, SwitchoverError:new('Appointment changed')
@@ -940,7 +945,7 @@ local function prepare_oneself(active_leaders, activation, err)
         if srv == nil or topology.expelled(vclockkeeper.instance_uuid, srv) then
             return nil, SwitchoverError:new('Alien vclockkeeper %q', vclockkeeper.instance_uuid)
         end
-        activation.uri = srv.uri
+        activation.keeper_uri = srv.uri
     end
     return activation
 end
@@ -948,14 +953,14 @@ end
 -- This may wait for a remote leader and replication. It must not hold
 -- ConfiguringRoles in a background failover task.
 local function wait_for_vclockkeeper_lsn(activation, deadline)
-    if activation.uri == nil then
+    if activation.keeper_uri == nil then
         return true
     end
 
     local timeout = deadline - fiber.clock()
     -- WARNING: implicit yield
     local vclockkeeper_info, err = errors.netbox_call(
-        pool.connect(activation.uri, {wait_connected = false}),
+        pool.connect(activation.keeper_uri, {wait_connected = false}),
         -- get_lsn timeout may be negative. It's ok.
         '__cartridge_failover_get_lsn', {timeout - vars.options.NETBOX_CALL_TIMEOUT},
         -- wake up strictly before the deadline.
@@ -991,7 +996,7 @@ local function activate_oneself(active_leaders, activation)
     end
     local appointment = activation.appointment
     local vclock = box.info.vclock
-    vars.activations[fiber.id()] = true
+    vars.activation_fiber_id = fiber.id()
 
     -- WARNING: implicit yield
     local ok, err = activation.session:activate(
@@ -1033,8 +1038,10 @@ local function constitute_oneself(active_leaders, opts)
     end
     local activation, err = read_appointment_for_activation(active_leaders)
     activation, err = prepare_oneself(active_leaders, activation, err)
-    if activation == nil or activation == true then
-        return activation, err
+    if err ~= nil then
+        return nil, err
+    elseif activation == nil then
+        return true
     end
     local ok, err = wait_for_vclockkeeper_lsn(activation, deadline)
     if not ok then
@@ -1072,6 +1079,7 @@ end
 function reconfigure_all(active_leaders)
     local confapplier = require('cartridge.confapplier')
     local retrying = false
+    local last_pending_reason
 ::start_over::
 
     if not wait_roles_configured(confapplier, active_leaders) then
@@ -1101,7 +1109,7 @@ function reconfigure_all(active_leaders)
     begin_role_config(confapplier)
     activation, consistency_err = FailoverError:pcall(prepare_oneself,
         active_leaders, activation, consistency_err)
-    if activation and activation ~= true and activation.uri ~= nil then
+    if activation ~= nil and activation.keeper_uri ~= nil then
         end_role_config(confapplier)
         local ok, err = FailoverError:pcall(wait_for_vclockkeeper_lsn, activation, deadline)
         if not wait_roles_configured(confapplier, active_leaders) then
@@ -1113,15 +1121,15 @@ function reconfigure_all(active_leaders)
         end
     end
 
-    local pending, retry_delay
+    local pending_reason, retry_delay
     local ok, err = FailoverError:pcall(function()
-        local ok, err = activation, consistency_err
-        if activation and activation ~= true then
-            ok, err = activate_oneself(active_leaders, activation)
+        if activation ~= nil then
+            local _, err = activate_oneself(active_leaders, activation)
+            consistency_err = err
         end
         fiber.testcancel()
-        if not ok then
-            log.info("Consistency isn't reached yet: %s", err.err)
+        if consistency_err ~= nil then
+            log.info("Consistency isn't reached yet: %s", consistency_err.err)
             retry_delay = math.max(0, deadline - fiber.clock())
             return true
         end
@@ -1133,12 +1141,11 @@ function reconfigure_all(active_leaders)
         if not retrying then
             vars.failover_trigger_cnt = vars.failover_trigger_cnt + 1
         end
-        local promote_err
-        promote_err, pending = apply_writability(active_leaders)
-        if promote_err ~= nil then
-            error(promote_err)
-        end
-        if pending then
+        local ready, reason = apply_writability(active_leaders)
+        if ready == nil then
+            error(reason)
+        elseif ready == false then
+            pending_reason = reason
             retry_delay = SYNCHRO_PROMOTE_RETRY_DELAY
             return true
         end
@@ -1176,9 +1183,9 @@ function reconfigure_all(active_leaders)
     end)
 
     local apply_total_elapsed = fiber.clock() - apply_total_start
-    if pending then
-        if not retrying then
-            log.info('Waiting to activate the current appointment')
+    if pending_reason ~= nil then
+        if pending_reason ~= last_pending_reason then
+            log.info('Failover pending: %s', pending_reason)
         end
     elseif ok then
         if retry_delay == nil then
@@ -1203,7 +1210,8 @@ function reconfigure_all(active_leaders)
         end
     until active_leaders[vars.replicaset_uuid] ~= vars.instance_uuid
         or (not vars.failover_paused and not vars.failover_suppressed)
-    retrying = retrying or pending
+    last_pending_reason = pending_reason
+    retrying = retrying or pending_reason ~= nil
     goto start_over
 end
 
@@ -1635,23 +1643,23 @@ local function cfg(clusterwide_config, opts)
     end
 
     vars.mode = failover_cfg.mode
-    local pending
+    local ready
     if ok == nil and vars.cache.is_rw and not box.cfg.read_only
     and not vars.activation_pending
     and active_leaders == vars.cache.active_leaders
     then
         -- Preserve the existing write setting while the provider is unavailable.
-        err = nil
+        ready = true
     else
-        err, pending = apply_writability(active_leaders)
+        ready, err = apply_writability(active_leaders)
     end
-    if err ~= nil then
+    if ready == nil then
         return nil, ApplyConfigError:new(
             'Unable to promote: %q',
             err
         )
     end
-    if pending and next(vars.schedule) == nil then
+    if ready == false and next(vars.schedule) == nil then
         schedule_add()
     end
 

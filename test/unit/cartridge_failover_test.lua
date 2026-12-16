@@ -49,11 +49,11 @@ test_remotely('test_activation_writability_contract', function()
     vars.cache.is_rw = true
     vars.cache.is_leader = true
 
-    vars.activations[1] = true
+    vars.activation_fiber_id = 1
     t.assert_equals(failover.is_rw(), false)
     t.assert_equals(failover.is_leader(), false)
 
-    vars.activations[1] = nil
+    vars.activation_fiber_id = nil
     vars.activation_pending = true
     t.assert_equals(failover.is_rw(), false)
     t.assert_equals(failover.is_leader(), false)
