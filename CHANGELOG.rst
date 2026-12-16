@@ -29,6 +29,8 @@ Fixed
 
 - Fixed the ``replication_connect_quorum`` deprecation warning on
   Tarantool 2.11+ by explicitly setting ``bootstrap_strategy = 'legacy'``.
+- Fixed authentication cookie rejection caused by clock skew of up to
+  5 seconds between cluster instances.
 
 -------------------------------------------------------------------------------
 [2.18.1] - 2026-09-16
