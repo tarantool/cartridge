@@ -62,6 +62,9 @@ local function setup_cluster(g, opts)
     S2 = g.cluster:server('storage-2')
     S3 = g.cluster:server('storage-3')
 
+    if g == g_stateboard then
+        R1.env.TARANTOOL_LOG = fio.pathjoin(R1.workdir, 'router.log')
+    end
     g.cluster:start()
     R1:eval([[
         local vars = require('cartridge.vars').new('cartridge.roles.coordinator')
@@ -357,6 +360,18 @@ add('test_coordinator_restart', function(g)
         t.assert_equals(helpers.list_cluster_issues(R1), {})
     end)
 end)
+
+function g_stateboard.test_rejected_candidate()
+    -- The router is the only candidate in its replicaset.
+    R1:eval([[require('membership').set_payload('state', 'OperationError')]])
+    local ok, err = pcall(helpers.retrying, {timeout = 20}, function()
+        local line = R1:grep_log('W> .*no appointment made .*reason=no_healthy_candidates.*')
+        t.assert_str_contains(line, 'checked=1')
+        t.assert_str_contains(line, router_1_uuid .. ': ' .. R1.advertise_uri .. ' state OperationError')
+    end)
+    R1:eval([[require('membership').set_payload('state', 'RolesConfigured')]])
+    t.assert(ok, err)
+end
 
 add('test_leader_restart', function(g)
     -----------------------------------------------------

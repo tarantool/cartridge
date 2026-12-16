@@ -32,16 +32,14 @@ vars:new('healthcheck', function(_, instance_uuid)
     assert(vars.topology_cfg.servers ~= nil)
 
     local server = vars.topology_cfg.servers[instance_uuid]
-    if server == nil or topology.disabled(instance_uuid, server) then
-        return false
+    if server == nil then
+        return false, 'not in topology'
+    elseif topology.disabled(instance_uuid, server) then
+        return false, 'disabled'
     end
 
-    local res, _ = topology.member_is_healthy(server.uri, instance_uuid)
-    if res == true then
-        return true
-    end
-
-    return false
+    local healthy, reason = topology.member_is_healthy(server.uri, instance_uuid)
+    return healthy == true, reason
 end)
 
 local DECISION_REASONS = {
@@ -115,6 +113,7 @@ end
 --       * DECISION_REASONS.NEW_LEADER_SELECTED
 --       * DECISION_REASONS.NO_HEALTHY_CANDIDATES
 --   - info.checked (number): Number of candidates actually checked
+--   - info.rejected (optional string): Rejection reasons when no candidate is healthy
 --
 -- @treturn[2] nil
 -- @treturn[2] table info Same as above
@@ -156,9 +155,11 @@ local function make_decision(ctx, replicaset_uuid)
     end
 
     local checked_count = 0
+    local rejected = {}
     for _, instance_uuid in ipairs(candidates) do
         checked_count = checked_count + 1
-        if vars.healthcheck(ctx.members, instance_uuid) then
+        local healthy, reason = vars.healthcheck(ctx.members, instance_uuid)
+        if healthy then
             local decision = pack_decision(instance_uuid)
             ctx.decisions[replicaset_uuid] = decision
             return decision, {
@@ -166,11 +167,13 @@ local function make_decision(ctx, replicaset_uuid)
                 checked = checked_count,
             }
         end
+        table.insert(rejected, string.format('%s: %s', instance_uuid, reason or 'unknown'))
     end
 
     return nil, {
         reason = DECISION_REASONS.NO_HEALTHY_CANDIDATES,
         checked = checked_count,
+        rejected = table.concat(rejected, '; '),
     }
 end
 
@@ -192,7 +195,7 @@ local function control_loop(session)
 
             if decision ~= nil then
                 table.insert(updates, {replicaset_uuid, decision.leader})
-                log.info(
+                log.warn(
                     'Replicaset %s%s: appoint new leader %s, previous leader %s (reason=%s, checked=%d)',
                     replicaset_uuid,
                     replicaset.alias ~= nil and '(' .. replicaset.alias .. ')' or '',
@@ -204,11 +207,12 @@ local function control_loop(session)
             else
                 if info.reason ~= DECISION_REASONS.CURRENT_LEADER_HEALTHY then
                     log.warn(
-                        'Replicaset %s%s: no appointment made (reason=%s, checked=%d)',
+                        'Replicaset %s%s: no appointment made (reason=%s, checked=%d)%s',
                         replicaset_uuid,
                         replicaset.alias ~= nil and '(' .. replicaset.alias .. ')' or '',
                         info.reason,
-                        info.checked
+                        info.checked,
+                        info.rejected and ' rejected=[' .. info.rejected .. ']' or ''
                     )
                 end
             end
