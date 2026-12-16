@@ -17,6 +17,7 @@ local rpc = require('cartridge.rpc')
 local pool = require('cartridge.pool')
 
 local raft_failover = require('cartridge.failover.raft')
+local rolling_upgrade = require('cartridge.failover.rolling_upgrade')
 
 local FailoverSetParamsError = errors.new_class('FailoverSetParamsError')
 local PromoteLeaderError = errors.new_class('PromoteLeaderError')
@@ -48,7 +49,7 @@ local function get_params()
     --   (added in v2.1.2-26)
     -- @tfield string etcd2_params.prefix
     --   Prefix used for etcd keys: `<prefix>/lock` and
-    --   `<prefix>/leaders`
+    --   `<prefix>/v1/leaders`.
     -- @tfield ?number etcd2_params.lock_delay
     --   Timeout (in seconds), determines lock's time-to-live (default: 10)
     -- @tfield ?table etcd2_params.endpoints
@@ -111,6 +112,8 @@ end
 --   (added in v2.7.7)
 -- @tparam ?boolean opts.check_cookie_hash
 --   (added in v2.7.8)
+-- @tparam ?boolean opts.rolling_upgrade
+--   Verify that the cluster and provider are ready to resume stateful failover.
 -- @treturn[1] boolean `true` if config applied successfully
 -- @treturn[2] nil
 -- @treturn[2] table Error description
@@ -127,6 +130,7 @@ local function set_params(opts)
         leader_autoreturn = '?boolean',
         autoreturn_delay = '?number',
         check_cookie_hash = '?boolean',
+        rolling_upgrade = '?boolean',
     })
 
     local topology_cfg = confapplier.get_deepcopy('topology')
@@ -138,6 +142,20 @@ local function set_params(opts)
 
     if opts == nil then
         return true
+    end
+
+    if opts.rolling_upgrade then
+        if opts.mode ~= 'stateful' or opts.state_provider ~= nil
+        or opts.etcd2_params ~= nil or opts.tarantool_params ~= nil then
+            return nil, FailoverSetParamsError:new('Resume stateful failover with the existing state provider')
+        end
+        local config = confapplier.get_active_config()
+        local ok, err = rolling_upgrade.check(topology_cfg, twophase.get_netbox_call_timeout())
+        if not ok then
+            return nil, err
+        elseif confapplier.get_active_config() ~= config then
+            return nil, FailoverSetParamsError:new('Cluster configuration changed during upgrade verification')
+        end
     end
 
     -- backward compatibility with older clusterwide config
@@ -241,7 +259,7 @@ end
 -- @tparam ?boolean opts.force_inconsistency
 --   (default: **false**)
 -- @tparam ?boolean opts.skip_error_on_change
---   Skip etcd error if vclockkeeper was changed between calls (default: **false**)
+--   Accepted for compatibility. Stateful promotion uses an atomic operation.
 --
 -- @treturn[1] boolean true On success
 -- @treturn[2] nil
@@ -265,9 +283,10 @@ local function promote(replicaset_leaders, opts)
             return nil, PromoteLeaderError:new('There is no active coordinator')
         end
 
+        local fn = opts and opts.force_inconsistency and 'force_appoint_leaders' or 'appoint_leaders'
         ok, err = rpc.call(
             'failover-coordinator',
-            'appoint_leaders',
+            fn,
             {replicaset_leaders},
             { uri = coordinator.uri }
         )
@@ -276,16 +295,6 @@ local function promote(replicaset_leaders, opts)
     end
     if ok == nil then
         return nil, err
-    end
-
-    if opts ~= nil and opts.force_inconsistency == true then
-        local ok, err = failover.force_inconsistency(replicaset_leaders, opts.skip_error_on_change)
-        if ok == nil then
-            return nil, PromoteLeaderError:new(
-                "Promotion succeeded, but inconsistency wasn't forced: %s",
-                errors.is_error_object(err) and err.err or err
-            )
-        end
     end
 
     local ok, err = failover.wait_consistency(replicaset_leaders)

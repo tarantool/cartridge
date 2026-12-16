@@ -22,6 +22,17 @@ Added
   ``null`` if the ``crud`` storage isn't initialized on the instance.
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Changed
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Stateful failover commits the leader and vclockkeeper together during
+  automatic failover and forced promotion. Stateful clusters can use a
+  coordinated restart or roll through disabled failover with static leaders.
+  Stateboard must be updated before resuming stateful failover.
+  With etcd v2, Cartridge migrates the existing state into ``<prefix>/v1/leaders``
+  when the first coordinator takes control. See :ref:`upgrade-stateful-failover`.
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Fixed
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

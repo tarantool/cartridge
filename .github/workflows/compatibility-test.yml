@@ -81,7 +81,16 @@ jobs:
         if: steps.cache-rocks.outputs.cache-hit != 'true'
 
       - run: tt rocks make
+      - name: Set up etcd v2 for stateful failover upgrades
+        if: matrix.cartridge == '2.18.1'
+        uses: tarantool/actions/setup-etcd@master
+        with:
+          version: v2.3.8
+          install-prefix: etcd-v2.3.8
+
       - run: .rocks/bin/luatest -v -p compatibility.*
+        env:
+          ETCD_PATH: etcd-v2.3.8/etcd
 
       # Cleanup cached paths
       - run: tt rocks remove cartridge

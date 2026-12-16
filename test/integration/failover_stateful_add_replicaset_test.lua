@@ -1,4 +1,5 @@
 local fio = require('fio')
+local json = require('json')
 local t = require('luatest')
 local helpers = require('test.helper')
 
@@ -116,6 +117,14 @@ g_etcd2.before_all(function()
         request_timeout = 1,
     })
 
+    local connection = g.client:get_session().connection
+    t.assert(connection:request('PUT', '/leaders', {
+        value = json.encode({[router_uuid] = router_1_uuid, [storage1_uuid] = storage1_1_uuid}),
+    }))
+    t.assert(connection:request('PUT', '/vclockkeeper/' .. storage1_uuid, {
+        value = json.encode({instance_uuid = storage1_1_uuid, vclock = {0}}),
+    }))
+
     setup_cluster(g)
 
     t.assert(g.cluster.main_server:call(
@@ -153,6 +162,18 @@ local function add(name, fn)
     g_etcd2[name] = fn
 end
 
+function g_etcd2.test_migrate_vclockkeepers(g)
+    local session = g.client:get_session()
+    helpers.retrying({}, function()
+        local resp = t.assert(session.connection:request('GET', '/v1/leaders'))
+        t.assert_equals(json.decode(resp.node.value).version, 1)
+        t.assert_equals(session:get_leaders()[storage1_uuid], storage1_1_uuid)
+        t.assert_equals(session:get_vclockkeeper(storage1_uuid).instance_uuid, storage1_1_uuid)
+        t.assert_equals(g.cluster:server('storage-1-leader'):eval('return box.info.ro'), false)
+        t.assert_equals(g.cluster:server('storage-1-replica'):eval('return box.info.ro'), true)
+    end)
+end
+
 add('test_add_new_replicaset_gets_leader', function(g)
     helpers.retrying({}, function()
         t.assert_equals(helpers.list_cluster_issues(g.cluster.main_server), {})
@@ -161,6 +182,20 @@ add('test_add_new_replicaset_gets_leader', function(g)
     helpers.retrying({}, function()
         local leaders = g.client:get_session():get_leaders()
         t.assert(leaders[storage1_uuid], 'storage-1 must have a leader')
+    end)
+
+    local main = g.cluster.main_server
+    local function edit_topology(args)
+        main:exec(function(args)
+            assert(require('cartridge').admin_edit_topology(args))
+        end, {args})
+    end
+
+    edit_topology({
+        replicasets = {{uuid = router_uuid, roles = {'vshard-router'}}},
+    })
+    helpers.retrying({}, function()
+        t.assert_equals(g.client:get_session():get_coordinator(), nil)
     end)
 
     local srv1 = helpers.Server:new({
@@ -188,6 +223,64 @@ add('test_add_new_replicaset_gets_leader', function(g)
     srv1:start()
     srv2:start()
 
+    -- Fail the first appointment read during bootstrap. There is no
+    -- coordinator to publish a new appointment and wake the replica up.
+    srv1:exec(function(provider)
+        local module = require('cartridge.' .. provider .. '-client')
+        local new = module.new
+        module.new = function(...)
+            module.new = new
+            local client = new(...)
+            local session = client:get_session()
+            local get_appointment = session.get_appointment
+            local activate = session.activate
+            session.activate = function(self, ...)
+                self.activate = activate
+                local ready = _G.test_failover.bootstrap_role_checked
+                    and _G.test_failover.bootstrap_hook_checked
+                _G.test_failover.bootstrap_activation_overlapped = not ready
+                assert(ready, 'Activation overlapped initial role configuration')
+                return activate(self, ...)
+            end
+            session.get_appointment = function(self)
+                self.get_appointment = get_appointment
+                _G.test_failover.bootstrap_read_failed = true
+                return nil, require('errors').new('TestError', 'Injected appointment read error')
+            end
+            return client
+        end
+        local roles = require('cartridge.roles')
+        local on_apply_config = roles.on_apply_config
+        roles.on_apply_config = function(...)
+            if not _G.test_failover.bootstrap_read_failed then
+                return on_apply_config(...)
+            end
+            roles.on_apply_config = on_apply_config
+            -- The last hook is still part of initial role configuration.
+            require('fiber').sleep(0.1)
+            assert(box.cfg.read_only)
+            local result = on_apply_config(...)
+            _G.test_failover.bootstrap_hook_checked = true
+            return result
+        end
+        local storage = require('vshard').storage
+        local cfg = storage.cfg
+        storage.cfg = function(config, instance_uuid)
+            if _G.test_failover.bootstrap_read_failed then
+                storage.cfg = cfg
+                assert(box.cfg.read_only)
+                assert(not config.sharding[box.info.cluster.uuid].replicas[instance_uuid].master)
+                -- Give a scheduled failover task a chance to run during cfg.
+                require('fiber').sleep(0.1)
+                assert(box.cfg.read_only)
+                local result = cfg(config, instance_uuid)
+                _G.test_failover.bootstrap_role_checked = true
+                return result
+            end
+            return cfg(config, instance_uuid)
+        end
+    end, {g == g_etcd2 and 'etcd2' or 'stateboard'})
+
     g.cluster.main_server.net_box:eval([[
         local membership = require('membership')
         local errors = require('errors')
@@ -200,59 +293,21 @@ add('test_add_new_replicaset_gets_leader', function(g)
         errors.assert('ProbeError', membership.probe_uri(...))
     ]], {srv2.advertise_uri})
 
-    local res = g.cluster.main_server:graphql({
-        query = [[
-            mutation(
-                $uri: String!,
-                $uuid: String!,
-                $replicaset_uuid: String!
-            ) {
-                join_server(
-                    uri: $uri,
-                    instance_uuid: $uuid,
-                    replicaset_uuid: $replicaset_uuid,
-                    roles: ["vshard-storage"],
-                    timeout: 30
-                )
-            }
-        ]],
-        variables = {
-            uri = srv1.advertise_uri,
-            uuid = storage2_1_uuid,
-            replicaset_uuid = storage2_uuid,
-        },
+    edit_topology({
+        replicasets = {{
+            uuid = storage2_uuid,
+            roles = {'vshard-storage'},
+            failover_priority = {storage2_1_uuid, storage2_2_uuid},
+            join_servers = {
+                {uri = srv1.advertise_uri, uuid = storage2_1_uuid},
+                {uri = srv2.advertise_uri, uuid = storage2_2_uuid},
+            },
+        }},
     })
-    t.assert_equals(res['data']['join_server'], true)
 
     helpers.retrying({timeout = 30}, function()
         srv1:connect_net_box()
     end)
-
-    g.cluster:wait_until_healthy()
-
-    res = g.cluster.main_server:graphql({
-        query = [[
-            mutation(
-                $uri: String!,
-                $uuid: String!,
-                $replicaset_uuid: String!
-            ) {
-                join_server(
-                    uri: $uri,
-                    instance_uuid: $uuid,
-                    replicaset_uuid: $replicaset_uuid,
-                    timeout: 30
-                )
-            }
-        ]],
-        variables = {
-            uri = srv2.advertise_uri,
-            uuid = storage2_2_uuid,
-            replicaset_uuid = storage2_uuid,
-        },
-    })
-    t.assert_equals(res['data']['join_server'], true)
-
     helpers.retrying({timeout = 30}, function()
         srv2:connect_net_box()
     end)
@@ -282,6 +337,39 @@ add('test_add_new_replicaset_gets_leader', function(g)
         t.assert_equals(state2, 'RolesConfigured',
             'Replica confapplier must reach RolesConfigured')
     end)
+
+    local session = g.client:get_session()
+    t.assert_equals(session:get_leaders()[storage2_uuid], nil)
+    t.assert_equals(session:get_vclockkeeper(storage2_uuid).instance_uuid, storage2_1_uuid)
+    t.assert_equals(srv1:eval('return _G.test_failover.bootstrap_read_failed'), true)
+    t.assert_equals(srv1:eval('return _G.test_failover.bootstrap_role_checked'), true)
+    t.assert_equals(srv1:eval('return _G.test_failover.bootstrap_hook_checked'), true)
+    t.assert_equals(srv1:eval('return _G.test_failover.bootstrap_activation_overlapped'), false)
+    t.assert_equals(srv1:eval([[return box.space._bucket ~= nil
+        and require('vshard').storage.internal.is_master]]), true)
+
+    -- Recover the provisional keeper after a restart during provider outage.
+    g.client:drop_session()
+    g.state_provider:stop()
+    srv1:stop()
+    srv1:start()
+    helpers.retrying({timeout = 30}, function()
+        t.assert_equals(srv1:eval([[
+            return require('cartridge.confapplier').get_state()
+        ]]), 'RolesConfigured')
+    end)
+    t.assert_equals(srv1:eval('return box.info.ro'), true)
+
+    g.state_provider:start()
+    helpers.retrying({timeout = 30}, function()
+        t.assert_equals(srv1:eval('return box.info.ro'), false)
+        local session = g.client:get_session()
+        t.assert_equals(session:get_leaders()[storage2_uuid], nil)
+        t.assert_equals(session:get_vclockkeeper(storage2_uuid).instance_uuid, storage2_1_uuid)
+    end)
+    edit_topology({
+        replicasets = {{uuid = router_uuid, roles = {'vshard-router', 'failover-coordinator'}}},
+    })
 
     helpers.retrying({timeout = 30}, function()
         local leaders = g.client:get_session():get_leaders()
