@@ -47,6 +47,7 @@ local DECISION_REASONS = {
     CURRENT_LEADER_HEALTHY = 'current_leader_healthy',
     FIRST_APPOINTMENT = 'first_appointment',
     NEW_LEADER_SELECTED = 'new_leader_selected',
+    NO_ELECTABLE_INSTANCES = 'no_electable_instances',
     NO_HEALTHY_CANDIDATES = 'no_healthy_candidates',
 }
 
@@ -111,6 +112,7 @@ end
 --       * DECISION_REASONS.CURRENT_LEADER_HEALTHY
 --       * DECISION_REASONS.FIRST_APPOINTMENT
 --       * DECISION_REASONS.NEW_LEADER_SELECTED
+--       * DECISION_REASONS.NO_ELECTABLE_INSTANCES
 --       * DECISION_REASONS.NO_HEALTHY_CANDIDATES
 --   - info.checked (number): Number of candidates actually checked
 --   - info.rejected (optional string): Rejection reasons when no candidate is healthy
@@ -141,6 +143,12 @@ local function make_decision(ctx, replicaset_uuid)
     local candidates = topology.get_leaders_order(
         vars.topology_cfg, replicaset_uuid
     )
+    if candidates[1] == nil then
+        return nil, {
+            reason = DECISION_REASONS.NO_ELECTABLE_INSTANCES,
+            checked = CHECKED_NONE,
+        }
+    end
 
     if current_decision == nil then
         -- This is a case when new replicaset is created.
