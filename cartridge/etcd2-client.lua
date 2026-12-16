@@ -280,13 +280,16 @@ local function collect_leaders(state)
     return leaders, nil, revisions
 end
 
-local function get_leaders(session)
-    checks('etcd2_session')
+local function get_leaders(session, opts)
+    checks('etcd2_session', {allow_legacy = '?boolean'})
     if not session:is_alive() then
         return nil, SessionError:new('Session is dropped')
     end
 
-    local state, err = read_state(session)
+    local state, err, index = read_state(session)
+    if index == 0 and opts and opts.allow_legacy then
+        state, err = migrate_state(session, true)
+    end
     if state == nil then
         return nil, err
     end

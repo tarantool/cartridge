@@ -169,6 +169,22 @@ function _G.__cartridge_failover_resume()
     vars.failover_paused = false
 end
 
+function _G.__cartridge_failover_rolling_upgrade_status()
+    local confapplier = require('cartridge.confapplier')
+    if vars.mode ~= 'disabled' or confapplier.get_state() ~= 'RolesConfigured' then
+        return nil, FailoverError:new('Instance is not ready in disabled failover mode')
+    end
+    if box.cfg.election_mode ~= nil and box.cfg.election_mode ~= 'off' then
+        return nil, FailoverError:new('Tarantool elections must be off during the upgrade')
+    end
+
+    return {
+        instance_uuid = vars.instance_uuid,
+        leader = vars.cache.active_leaders[vars.replicaset_uuid],
+        read_only = box.info.ro,
+    }
+end
+
 local reconfigure_all -- function implemented below
 
 --- Cancel all pending reconfigure_all tasks.

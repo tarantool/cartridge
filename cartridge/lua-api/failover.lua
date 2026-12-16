@@ -17,6 +17,7 @@ local rpc = require('cartridge.rpc')
 local pool = require('cartridge.pool')
 
 local raft_failover = require('cartridge.failover.raft')
+local rolling_upgrade = require('cartridge.failover.rolling_upgrade')
 
 local FailoverSetParamsError = errors.new_class('FailoverSetParamsError')
 local PromoteLeaderError = errors.new_class('PromoteLeaderError')
@@ -111,6 +112,8 @@ end
 --   (added in v2.7.7)
 -- @tparam ?boolean opts.check_cookie_hash
 --   (added in v2.7.8)
+-- @tparam ?boolean opts.rolling_upgrade
+--   Verify that the cluster and provider are ready to resume stateful failover.
 -- @treturn[1] boolean `true` if config applied successfully
 -- @treturn[2] nil
 -- @treturn[2] table Error description
@@ -127,6 +130,7 @@ local function set_params(opts)
         leader_autoreturn = '?boolean',
         autoreturn_delay = '?number',
         check_cookie_hash = '?boolean',
+        rolling_upgrade = '?boolean',
     })
 
     local topology_cfg = confapplier.get_deepcopy('topology')
@@ -138,6 +142,20 @@ local function set_params(opts)
 
     if opts == nil then
         return true
+    end
+
+    if opts.rolling_upgrade then
+        if opts.mode ~= 'stateful' or opts.state_provider ~= nil
+        or opts.etcd2_params ~= nil or opts.tarantool_params ~= nil then
+            return nil, FailoverSetParamsError:new('Resume stateful failover with the existing state provider')
+        end
+        local config = confapplier.get_active_config()
+        local ok, err = rolling_upgrade.check(topology_cfg, twophase.get_netbox_call_timeout())
+        if not ok then
+            return nil, err
+        elseif confapplier.get_active_config() ~= config then
+            return nil, FailoverSetParamsError:new('Cluster configuration changed during upgrade verification')
+        end
     end
 
     -- backward compatibility with older clusterwide config

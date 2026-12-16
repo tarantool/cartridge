@@ -1118,19 +1118,13 @@ is supported; an existing deletion
 revision requires a new coordinator appointment. Retain the state provider
 backup to recover deletion history.
 
-Upgrade all Cartridge instances during the same maintenance window. Rolling
-upgrades between the old and new stateful failover protocols are unsupported.
-Do not change topology, switch state providers or promote leaders during the
-upgrade. Perform administrative topology changes and manual promotions one at
+Choose a coordinated restart or the rolling procedure below. Both procedures
+switch the stateful protocol only after all enabled instances have been
+upgraded. Perform administrative topology changes and manual promotions one at
 a time, and stop an instance before expelling it.
 
-For maintenance that requires disabling failover, first pause application
-writes and switch manual election mode back to ``off`` using the supported
-migration helper. Verify that the static leaders match the intended writable
-instances before disabling stateful failover. Re-enable stateful failover after
-updating all instances and the state provider, and verify appointments before
-resuming writes. Disabling failover alone does not make a mixed-version
-deployment safe.
+Coordinated restart
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 #. Pause application writes and stop all Cartridge instances.
 #. Back up the state provider. For Stateboard, stop it, back up its data
@@ -1155,6 +1149,44 @@ writes a new coordinator epoch into the document. A previous coordinator's
 outstanding write can succeed only before that epoch is installed. The complete
 etcd failover document must fit within the configured etcd request limits;
 consider Stateboard for large clusters.
+
+Rolling upgrade with static leaders
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Old and new Cartridge instances can run together with automatic failover
+disabled. The configured static leaders serve traffic during the rolling
+restart. Plan for a short per-replicaset interruption when restarting its
+static leader or activating the new protocol. Use the coordinated procedure
+if the application requires continuous synchronous writes or cannot run
+with elections and automatic failover disabled.
+
+#. While every instance still runs the old release, quiesce application writes
+   and drain outstanding failover operations. For manual election, switch
+   back to ``off`` using the supported migration helper. Verify that every
+   configured static leader is the current stateful appointment and writable.
+   Align them with a consistent switchover before continuing if needed.
+#. Apply ``cartridge.failover_set_params({mode = 'disabled'})`` on the old
+   release. Verify that the static leaders are writable and the previous
+   coordinator has released its lock. Keep the topology, leader order and
+   state provider fixed. Back up the provider once it is idle, then resume
+   application writes to the static leaders.
+#. Upgrade and restart one Cartridge instance at a time, waiting for it to
+   rejoin before moving on. Keep disabled instances out of service until they
+   have been upgraded. With Stateboard, restart it on the new binary using its
+   existing data directory. With etcd v2, keep the same prefix and keys.
+#. After all enabled instances have rejoined, resume stateful failover with
+   ``cartridge.failover_set_params({mode = 'stateful', rolling_upgrade = true})``.
+   This checks every enabled instance for protocol support and applied static
+   leadership. It checks that the idle provider still appoints those leaders
+   and that Stateboard supports the new RPCs. The first etcd v2 coordinator
+   imports the legacy state when it takes control. Verify the resulting
+   appointments and writable instances before restoring manual election mode
+   or issuing promotions.
+
+Before enabling the new protocol, keep failover disabled to roll back
+Cartridge instances one at a time. If Stateboard has already been upgraded,
+restore its old binary and provider backup before enabling the old protocol.
+Once the new protocol is active, use a coordinated recovery for downgrade.
 
 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 Raft failover (beta)
