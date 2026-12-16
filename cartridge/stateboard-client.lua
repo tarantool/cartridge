@@ -45,11 +45,11 @@ local function get_lock_delay(session)
     return lock_delay
 end
 
-local function set_leaders(session, updates, force)
-    checks('stateboard_session', 'table', '?boolean')
+local function set_leaders(session, updates, opts)
+    checks('stateboard_session', 'table', {force = '?boolean'})
     assert(session.connection ~= nil)
 
-    local fn = force and 'force_appoint_leaders' or 'set_leaders'
+    local fn = opts and opts.force and 'force_appoint_leaders' or 'set_leaders'
     local ok, err = errors.netbox_call(session.connection,
         fn, {updates},
         {timeout = session.call_timeout}

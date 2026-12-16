@@ -7,6 +7,12 @@ local errors = require('errors')
 local ClientError  = errors.new_class('ClientError')
 local SessionError = errors.new_class('SessionError')
 
+-- /lock: {"uuid": "coordinator-uuid", "uri": "localhost:3301"} with a TTL.
+-- /v1/leaders: {"version": 1, "coordinator": 42, "replicasets": {
+--   "replicaset-uuid": {"instance_uuid": "leader-uuid", "revision": 43}
+-- }}.
+-- The coordinator epoch is the /lock createdIndex. An outstanding write can
+-- still win until the new coordinator installs its epoch with a state CAS.
 local STATE_KEY = '/v1/leaders'
 
 local function decode_state(value)
@@ -30,6 +36,7 @@ local function read_state(session)
     return state, err, resp.node.modifiedIndex
 end
 
+-- The updater returns nil when no write is needed.
 local function update_state(session, update, ...)
     local deadline = fiber.clock() + session.connection.request_timeout
     local write_err
@@ -39,15 +46,15 @@ local function update_state(session, update, ...)
             return nil, err
         end
 
-        local state, err = update(session, state, index, ...)
-        if state == nil then
+        local new_state, err = update(session, state, index, ...)
+        if err ~= nil then
             return nil, err
-        elseif state == false then
-            return true -- No state change required.
+        elseif new_state == nil then
+            return true
         end
 
         local args = index == 0 and {prevExist = false} or {prevIndex = index}
-        args.value = json.encode(state)
+        args.value = json.encode(new_state)
         local resp
         resp, write_err = session.connection:request('PUT', STATE_KEY, args)
         if resp ~= nil then
@@ -216,12 +223,12 @@ local function set_leaders_impl(session, state, index, leaders, force)
     return state
 end
 
-local function set_leaders(session, updates, force)
-    checks('etcd2_session', 'table', '?boolean')
+local function set_leaders(session, updates, opts)
+    checks('etcd2_session', 'table', {force = '?boolean'})
     if not session:is_locked() then
         return nil, SessionError:new('You are not holding the lock')
     end
-    return update_state(session, set_leaders_impl, updates, force)
+    return update_state(session, set_leaders_impl, updates, opts and opts.force)
 end
 
 local function reconcile_appointments_impl(session, state, index, replicasets, expelled, leaderless)
@@ -254,7 +261,9 @@ local function reconcile_appointments_impl(session, state, index, replicasets, e
             changed = true
         end
     end
-    return changed and state or false
+    if changed then
+        return state
+    end
 end
 
 local function reconcile_appointments(session, replicasets, expelled, leaderless)

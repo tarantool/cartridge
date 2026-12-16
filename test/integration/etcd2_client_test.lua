@@ -157,7 +157,7 @@ function g.test_appointments()
     t.assert(c:set_leaders({{'A', 'a2'}}))
     local appointment = c:get_appointment('A')
 
-    local ok, err = c:set_leaders({{'A', 'a2'}, {'A', 'a3'}}, true)
+    local ok, err = c:set_leaders({{'A', 'a2'}, {'A', 'a3'}}, {force = true})
     t.assert_equals(ok, nil)
     t.assert_covers(err, {
         class_name = 'SessionError',
@@ -165,7 +165,7 @@ function g.test_appointments()
     })
     t.assert_equals(c:get_appointment('A'), appointment)
 
-    t.assert(c:set_leaders({{'A', 'a2'}}, true))
+    t.assert(c:set_leaders({{'A', 'a2'}}, {force = true}))
     t.assert_equals(c:get_vclockkeeper('A'), {
         replicaset_uuid = 'A',
         instance_uuid = 'a2',
@@ -182,7 +182,7 @@ function g.test_appointments()
         return request(self, method, key, ...)
     end
 
-    t.assert(c:set_leaders({{'A', 'a1'}}, true))
+    t.assert(c:set_leaders({{'A', 'a1'}}, {force = true}))
     t.assert_equals(c:get_leaders(), {A = 'a1', B = 'b1'})
     t.assert_equals(c:get_vclockkeeper('B').vclock, {20})
 end
@@ -342,7 +342,7 @@ function g.test_outage()
 
     t.assert(c1:acquire_lock(payload))
     t.assert(c1:acquire_lock(payload))
-    t.assert(c1:set_leaders({{'A', 'a1'}}, true))
+    t.assert(c1:set_leaders({{'A', 'a1'}}, {force = true}))
 
     local request = c1.connection.request
     c1.connection.request = function(self, method, key, ...)
@@ -350,17 +350,17 @@ function g.test_outage()
             self.request = request
             t.assert(c2.connection:request('DELETE', '/lock'))
 
-            local ok, err = c1:set_leaders({{'A', 'a2'}}, true)
+            local ok, err = c1:set_leaders({{'A', 'a2'}}, {force = true})
             t.assert_equals(ok, nil)
             t.assert_equals(err.err, 'You are not holding the lock')
 
             t.assert(c2:acquire_lock(payload))
-            t.assert(c2:set_leaders({{'A', 'a3'}}, true))
+            t.assert(c2:set_leaders({{'A', 'a3'}}, {force = true}))
         end
         return request(self, method, key, ...)
     end
 
-    local ok, err = c1:set_leaders({{'A', 'a2'}}, true)
+    local ok, err = c1:set_leaders({{'A', 'a2'}}, {force = true})
     t.assert_equals(ok, nil)
     t.assert_equals(err.err, 'You are not holding the lock')
     t.assert_equals(c2:get_leaders(), {A = 'a3'})
@@ -369,6 +369,38 @@ function g.test_outage()
     local ok, err = c1:acquire_lock(payload)
     t.assert_equals(ok, nil)
     t.assert_equals(err.err, 'The lock was stolen')
+end
+
+function g.test_claim_retains_write_committed_before_new_epoch()
+    local old = create_client():get_session()
+    local new = create_client():get_session()
+    local old_request = old.connection.request
+    local new_request = new.connection.request
+
+    t.assert(old:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
+    t.assert(old:set_leaders({{'A', 'a1'}}, {force = true}))
+    old.connection.request = function(self, method, key, args, ...)
+        if method ~= 'PUT' or key ~= '/v1/leaders' then
+            return old_request(self, method, key, args, ...)
+        end
+        self.request = old_request
+        t.assert(new.connection:request('DELETE', '/lock'))
+        local committed
+        new.connection.request = function(conn, new_method, new_key, ...)
+            if new_method == 'PUT' and new_key == key then
+                conn.request = new_request
+                -- /lock already belongs to new, but its epoch is not installed yet.
+                committed = t.assert(old_request(self, method, key, args))
+            end
+            return new_request(conn, new_method, new_key, ...)
+        end
+        t.assert(new:acquire_lock({uuid = uuid.str(), uri = 'localhost:11'}))
+        return committed
+    end
+
+    t.assert(old:set_leaders({{'A', 'a2'}}, {force = true}))
+    t.assert_equals(new:get_leaders(), {A = 'a2'})
+    t.assert_equals(new:get_vclockkeeper('A').instance_uuid, 'a2')
 end
 
 function g.test_client_session()
@@ -543,7 +575,7 @@ function g.test_bootstrap_after_coordinator()
     local owner = create_client():get_session()
     local peer = create_client():get_session()
     t.assert(owner:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
-    t.assert(owner:set_leaders({{'A', 'a1'}}, true))
+    t.assert(owner:set_leaders({{'A', 'a1'}}, {force = true}))
 
     local unused = t.assert(peer:get_appointment('B'))
     t.assert_equals(unused.revision, nil)
@@ -559,7 +591,7 @@ function g.test_bootstrap_after_coordinator()
     t.assert_equals(err.err, 'Vclockkeeper changed between calls')
     t.assert_equals(peer:get_leaders(), {A = 'a1'})
 
-    t.assert(owner:set_leaders({{'B', 'b1'}}, true))
+    t.assert(owner:set_leaders({{'B', 'b1'}}, {force = true}))
     t.assert_equals(peer:get_vclockkeeper('B').vclock, {10})
     local ok, err = peer:activate('B', 'b1', provisional, {30})
     t.assert_equals(ok, nil)
@@ -581,7 +613,7 @@ function g.test_reconcile_expelled_instances()
     local absent = t.assert(peer:get_appointment('A'))
     local provisional = t.assert(peer:get_appointment('B'))
     t.assert(peer:activate('B', 'b1', provisional, {10}))
-    t.assert(owner:set_leaders({{'C', 'c1'}, {'D', 'd1'}}, true))
+    t.assert(owner:set_leaders({{'C', 'c1'}, {'D', 'd1'}}, {force = true}))
     t.assert(peer:activate('E', 'e1', peer:get_appointment('E'), {10}))
 
     -- A was removed before its first write; B has only a provisional keeper.
@@ -611,8 +643,8 @@ function g.test_reconcile_expelled_instances()
 
     -- The same replicaset UUID may be reused with a new instance UUID.
     t.assert(peer:activate('A', 'a2', peer:get_appointment('A'), {30}))
-    t.assert(owner:set_leaders({{'B', 'b2'}}, true))
-    local ok, err = owner:set_leaders({{'D', 'd2'}, {'A', 'a1'}}, true)
+    t.assert(owner:set_leaders({{'B', 'b2'}}, {force = true}))
+    local ok, err = owner:set_leaders({{'D', 'd2'}, {'A', 'a1'}}, {force = true})
     t.assert_equals(ok, nil)
     t.assert_equals(err.err, 'Appointment changed')
     t.assert_equals(peer:get_leaders(), {B = 'b2', C = 'c2', D = 'd1'})
@@ -625,14 +657,14 @@ function g.test_longpoll_appointment_revision()
     local owner = create_client():get_session()
     local client = create_client()
     t.assert(owner:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
-    t.assert(owner:set_leaders({{'A', 'a1'}}, true))
+    t.assert(owner:set_leaders({{'A', 'a1'}}, {force = true}))
     local leaders, err, revisions = client:longpoll(0)
     t.assert_equals(err, nil)
     t.assert_equals(leaders, {A = 'a1'})
     t.assert_equals(revisions.A, owner:get_appointment('A').revision)
     local old_revision = revisions.A
 
-    t.assert(owner:set_leaders({{'A', 'a2'}}, true))
+    t.assert(owner:set_leaders({{'A', 'a2'}}, {force = true}))
     t.assert(owner:set_leaders({{'A', 'a1'}}))
     -- Simulate a reconnect / a watch whose intermediate event was missed.
     client:drop_session()
@@ -660,7 +692,7 @@ function g.test_vclockkeeper()
     t.assert_equals(err.err, 'Vclockkeeper changed between calls')
 
     t.assert(session:acquire_lock({uuid = uuid.str(), uri = 'localhost:9'}))
-    t.assert(session:set_leaders({{'A', 'a1'}}, true))
+    t.assert(session:set_leaders({{'A', 'a1'}}, {force = true}))
     t.assert_equals(session:get_vclockkeeper('A'), {
         replicaset_uuid = 'A',
         instance_uuid = 'a1',

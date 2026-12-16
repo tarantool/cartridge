@@ -261,7 +261,7 @@ g_synchro_stateboard.after_all(after_all)
 local function before_each(g)
     g.session = g.client:get_session()
     t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
-    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}, true))
+    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}, {force = true}))
 
     helpers.retrying({}, function()
         t.assert_equals(helpers.list_cluster_issues(A1), {})
@@ -451,7 +451,7 @@ local function test_synchro_queue_handover(g)
         B1:exec(function() _G.__cartridge_failover_resume() end)
     end
 
-    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB2}}, true))
+    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB2}}, {force = true}))
     helpers.retrying({}, assert_frozen_queue)
     fiber.sleep(math.max(0, deadline - fiber.clock()) + 0.1)
     assert_frozen_queue()

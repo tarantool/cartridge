@@ -104,7 +104,8 @@ end
 --
 -- @function make_decision
 -- @local
--- @tparam table ctx The failover context table (must include .members and .decisions)
+-- @tparam table members Membership snapshot
+-- @tparam table decisions Last committed decisions
 -- @tparam string replicaset_uuid UUID of the replicaset
 --
 -- @treturn[1] table decision The decision table with `leader` and `immunity` fields
@@ -120,15 +121,15 @@ end
 --
 -- @treturn[2] nil
 -- @treturn[2] table info Same as above
-local function make_decision(ctx, replicaset_uuid)
-    checks({members = 'table', decisions = 'table'}, 'string')
+local function make_decision(members, decisions, replicaset_uuid)
+    checks('table', 'table', 'string')
 
-    local current_decision = ctx.decisions[replicaset_uuid]
+    local current_decision = decisions[replicaset_uuid]
     if current_decision ~= nil then
         local current_leader_uuid = current_decision.leader
         local current_leader = vars.topology_cfg.servers[current_leader_uuid]
         if topology.electable(current_leader_uuid, current_leader)
-            and vars.healthcheck(ctx.members, current_leader_uuid) then
+            and vars.healthcheck(members, current_leader_uuid) then
             return nil, {
                 reason = DECISION_REASONS.CURRENT_LEADER_HEALTHY,
                 checked = CHECKED_NONE,
@@ -165,7 +166,7 @@ local function make_decision(ctx, replicaset_uuid)
     local checked_count = 0
     for _, instance_uuid in ipairs(candidates) do
         checked_count = checked_count + 1
-        if vars.healthcheck(ctx.members, instance_uuid) then
+        if vars.healthcheck(members, instance_uuid) then
             local decision = pack_decision(instance_uuid)
             return decision, {
                 reason = DECISION_REASONS.NEW_LEADER_SELECTED,
@@ -181,7 +182,7 @@ local function make_decision(ctx, replicaset_uuid)
 end
 
 local function with_appointments_lock(session, fn, ...)
-    local lock = session.appointments_lock
+    local lock = session.ctx.appointments_lock
     lock:put(true)
     local result, err = CoordinatorError:pcall(fn, session, ...)
     lock:get()
@@ -190,28 +191,28 @@ end
 
 local function drop_session(session)
     session:drop()
-    session.reconnect:put(true, 0)
+    session.ctx.reconnect:put(true, 0)
 end
 
 local function publish_decisions(session)
     local ctx = session.ctx
     log.info('Making decisions')
 
-    ctx.members = membership.members()
+    local members = membership.members()
 
     local updates = {}
     local decisions = {}
 
     for replicaset_uuid, replicaset in pairs(vars.topology_cfg.replicasets) do
         local prev = ctx.decisions[replicaset_uuid]
-        local decision, info = make_decision(ctx, replicaset_uuid)
+        local decision, info = make_decision(members, ctx.decisions, replicaset_uuid)
         local prev_leader_uuid = prev ~= nil and prev.leader ~= nil and prev.leader or 'none'
 
         if decision ~= nil then
             table.insert(updates, {replicaset_uuid, decision.leader})
             decisions[replicaset_uuid] = decision
             log.info(
-                'Replicaset %s%s: appoint new leader %s, previous leader %s (reason=%s, checked=%d)',
+                'Replicaset %s%s: proposing leader %s, previous leader %s (reason=%s, checked=%d)',
                 replicaset_uuid,
                 replicaset.alias ~= nil and '(' .. replicaset.alias .. ')' or '',
                 describe(decision.leader),
@@ -233,13 +234,14 @@ local function publish_decisions(session)
 
     local now = fiber.clock()
     if next(updates) ~= nil then
-        local ok, err = session:set_leaders(updates, true)
+        local ok, err = session:set_leaders(updates, {force = true})
         if ok == nil then
             return nil, err
         end
         for replicaset_uuid, decision in pairs(decisions) do
             ctx.decisions[replicaset_uuid] = decision
         end
+        log.info('Committed %d automatic appointments', #updates)
     end
     return now
 end
@@ -352,29 +354,30 @@ local function take_control(client)
     end
 
     local ctx = {
-        members = nil,
-        decisions = {}
+        decisions = {},
+        appointments_lock = fiber.channel(1),
+        reconnect = fiber.channel(1),
     }
     for replicaset_uuid, leader_uuid in pairs(leaders) do
         ctx.decisions[replicaset_uuid] = pack_decision(leader_uuid)
     end
-    session.appointments_lock = fiber.channel(1)
-    session.reconnect = fiber.channel(1)
     session.ctx = ctx
 
     log.info('Lock acquired')
     --------------------------------------------------------------------
     local control_fiber = fiber.new(function()
         control_loop(session)
-        session.reconnect:put(true, 0)
+        ctx.reconnect:put(true, 0)
     end)
     control_fiber:name('failover-coordinate')
 
     -- Warning: fragile code.
     -- The goal: perform garbage collection when the fiber is cancelled
+    local failed = false
     repeat
-        local ok, reconnect = pcall(session.reconnect.get, session.reconnect, lock_delay/2)
+        local ok, reconnect = pcall(ctx.reconnect.get, ctx.reconnect, lock_delay/2)
         if not ok or reconnect then
+            failed = ok and reconnect == true
             break
         end
 
@@ -389,7 +392,8 @@ local function take_control(client)
     pcall(fiber.cancel, control_fiber)
 
     log.info('Lock released')
-    return true
+    -- Throttle retries when a provider error ends the session soon after acquisition.
+    return not failed
 end
 
 local function take_control_loop(client)
@@ -525,7 +529,7 @@ local function appoint_leaders_impl(session, leaders, force)
 
         local replicaset_alias = _get_replicaset_alias_by_replicaset_uuid(replicaset_uuid)
         log.info(
-            'Replicaset %s%s: appoint new leader %s, previous leader %s (manual)',
+            'Replicaset %s%s: proposing leader %s, previous leader %s (manual)',
             replicaset_uuid,
             replicaset_alias ~= nil and '(' .. replicaset_alias .. ')' or '',
             describe(leader_uuid),
@@ -535,7 +539,7 @@ local function appoint_leaders_impl(session, leaders, force)
         table.insert(updates, {replicaset_uuid, leader_uuid})
     end
 
-    local ok, err = session:set_leaders(updates, force)
+    local ok, err = session:set_leaders(updates, {force = force})
     vars.membership_notification:broadcast()
     if ok == nil then
         drop_session(session)
@@ -547,6 +551,7 @@ local function appoint_leaders_impl(session, leaders, force)
     for _, update in ipairs(updates) do
         session.ctx.decisions[update[1]] = pack_decision(update[2])
     end
+    log.info('Committed %d manual appointments', #updates)
     return true
 end
 

@@ -378,21 +378,21 @@ add('test_manual_appointment_after_automatic_decision', function(g)
         local published = fiber.channel(2)
         local order = {}
 
-        session.set_leaders = function(self, updates, force)
+        session.set_leaders = function(self, updates, opts)
             for _, update in ipairs(updates) do
                 if update[1] == rs then
                     if update[2] == automatic_leader then
-                        assert(force)
+                        assert(opts.force)
                         paused:put(true)
                         assert(resume:get(5), 'Automatic appointment was not resumed')
                     end
                     table.insert(order, update[2])
-                    local ok, err = set_leaders(self, updates, force)
+                    local ok, err = set_leaders(self, updates, opts)
                     published:put({ok, err}, 0)
                     return ok, err
                 end
             end
-            return set_leaders(self, updates, force)
+            return set_leaders(self, updates, opts)
         end
 
         vars.healthcheck = function(members, uuid)
@@ -438,15 +438,15 @@ add('test_concurrent_forced_promotion', function()
         local resume = fiber.channel(1)
         local reset = fiber.channel(1)
         local promoted = fiber.channel(1)
-        coordinator.set_leaders = function(self, updates, force)
-            if force and updates[1][1] == rs and updates[1][2] == forced_leader then
+        coordinator.set_leaders = function(self, updates, opts)
+            if opts.force and updates[1][1] == rs and updates[1][2] == forced_leader then
                 paused:put(true, 0)
                 assert(resume:get(10))
-                local ok, err = set_leaders(self, updates, force)
+                local ok, err = set_leaders(self, updates, opts)
                 reset:put({ok, err}, 0)
                 return ok, err
             end
-            return set_leaders(self, updates, force)
+            return set_leaders(self, updates, opts)
         end
 
         local first = fiber.create(cartridge.failover_promote, {
@@ -459,7 +459,7 @@ add('test_concurrent_forced_promotion', function()
                 promoted:put({cartridge.failover_promote({[rs] = next_leader})})
             end)
             local deadline = fiber.clock() + 5
-            while promoted:is_empty() and not coordinator.appointments_lock:has_writers() do
+            while promoted:is_empty() and not coordinator.ctx.appointments_lock:has_writers() do
                 assert(fiber.clock() < deadline)
                 fiber.sleep(0.01)
             end

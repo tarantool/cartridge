@@ -185,7 +185,7 @@ local function before_each(g)
     helpers.retrying({}, function()
         t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
     end)
-    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}, true))
+    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}, {force = true}))
 
     helpers.retrying({}, function()
         t.assert_equals(helpers.list_cluster_issues(A1), {})
@@ -338,7 +338,7 @@ function g_etcd2.test_caches_appointment_without_leader()
             return leader and leader == nil
         end, {uA}), true)
     end)
-    t.assert(g_etcd2.session:set_leaders({{uA, uA1}}, true))
+    t.assert(g_etcd2.session:set_leaders({{uA, uA1}}, {force = true}))
     t.assert(ok, err)
 end
 
@@ -352,7 +352,7 @@ add('test_2pc_forceful', function(g)
     -- 6. Expect it to become rw
 
     -- Prevent wait_lsn from accomplishing successfully
-    t.assert(g.session:set_leaders({{uB, 'nobody'}}, true))
+    t.assert(g.session:set_leaders({{uB, 'nobody'}}, {force = true}))
     helpers.retrying({}, function()
         t.assert_equals(B1:eval(q_leadership, {uB}), 'nobody')
     end)
@@ -398,7 +398,7 @@ add('test_2pc_forceful', function(g)
     )
 
     -- Manually set B1 as vclockkeeper
-    t.assert(g.session:set_leaders({{uB, uB1}}, true))
+    t.assert(g.session:set_leaders({{uB, uB1}}, {force = true}))
 
     -- Expect it to become rw
     helpers.retrying({}, function()
@@ -477,7 +477,7 @@ local function test_2pc_during_wait_lsn(g, paused)
     helpers.retrying({}, function()
         t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
     end)
-    t.assert(g.session:set_leaders({{uB, uB1}}, true))
+    t.assert(g.session:set_leaders({{uB, uB1}}, {force = true}))
     local params = A1:call('package.loaded.cartridge.failover_get_params')
     if params.mode == 'disabled' then
         t.assert(A1:call('package.loaded.cartridge.failover_set_params', {{mode = 'stateful'}}))
@@ -527,7 +527,7 @@ local function test_promotion_forceful(g, opts)
     })
 
     -- Manually set B2 as vclockkeeper
-    t.assert(g.session:set_leaders({{uB, uB2}}, true))
+    t.assert(g.session:set_leaders({{uB, uB2}}, {force = true}))
 
     -- Expect it to become rw
     helpers.retrying({}, function()
@@ -908,7 +908,7 @@ add('test_activation_rejects_delayed_reply', function(g)
         t.assert_equals(B2:eval('return _G.test_failover.activation_reached:get(5)'), first.revision)
 
         t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
-        t.assert(g.session:set_leaders({{uB, uB1}}, true))
+        t.assert(g.session:set_leaders({{uB, uB1}}, {force = true}))
         t.assert(g.session:set_leaders({{uB, uB2}}))
         local second = t.assert(g.session:get_appointment(uB))
         t.assert_not_equals(first.revision, second.revision)
@@ -1250,7 +1250,7 @@ local function test_empty_provider_keeps_current_leader(g)
 
     -- Restore the existing leader first, then use consistent switchover.
     t.assert(g.session:acquire_lock({uuid = 'test-uuid', uri = 'test'}))
-    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB2}}, true))
+    t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB2}}, {force = true}))
     helpers.retrying({}, function()
         t.assert_equals(B1:eval(q_readonliness), true)
         t.assert_equals(B2:eval(q_readonliness), false)
@@ -1446,7 +1446,7 @@ end)
 add('test_activation_rejects_replaced_appointment', function(g)
     local session = g.session
     local rs = helpers.uuid('c')
-    t.assert(session:set_leaders({{rs, 'a1'}}, true))
+    t.assert(session:set_leaders({{rs, 'a1'}}, {force = true}))
     local appointment = t.assert(session:get_appointment(rs))
 
     for _, leader in ipairs({'a2', 'a1'}) do
@@ -1473,7 +1473,7 @@ add('test_api', function(g)
     end
 
     -- Keep the target read-only until a forced promotion commits.
-    t.assert(g.session:set_leaders({{uB, 'nobody'}}, true))
+    t.assert(g.session:set_leaders({{uB, 'nobody'}}, {force = true}))
     t.assert(g.session:set_leaders({{uB, uB1}}))
 
     -- Enable coordinator
@@ -1510,9 +1510,9 @@ add('test_api', function(g)
         local vars = require('cartridge.vars').new('cartridge.roles.coordinator')
         local session = vars.client.session
         local set_leaders = session.set_leaders
-        session.set_leaders = function(self, _, force)
+        session.set_leaders = function(self, _, opts)
             self.set_leaders = set_leaders
-            assert(force)
+            assert(opts.force)
             return nil, require('errors').new('ArtificialError', 'Boo')
         end
     ]])
