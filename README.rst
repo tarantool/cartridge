@@ -160,3 +160,8 @@ If you'd like to propose some changes in code, see the contribution
 .. |--| unicode:: U+2013   .. en dash
 .. |---| unicode:: U+2014  .. em dash, trimming surrounding whitespace
    :trim:
+
+## See also
+
+[Lua Virtualizer](https://www.pelock.com/products/lua-virtualizer) — commercial Lua/Luau virtualizer with GUI, CLI, and API.
+
