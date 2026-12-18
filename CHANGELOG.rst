@@ -40,6 +40,9 @@ Fixed
 - Fixed authentication cookie rejection caused by clock skew of up to
   5 seconds between cluster instances.
 
+- On failed migration to manual election mode, restore the local election
+  settings in effect immediately before the switch.
+
 -------------------------------------------------------------------------------
 [2.18.1] - 2026-09-16
 -------------------------------------------------------------------------------

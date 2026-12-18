@@ -445,6 +445,7 @@ end
 g.test_switch_to_manual_rolls_back_after_promote_error_and_retries = function()
     assert_cluster_is_off()
 
+    local fencing_mode = get_state(g.leader).election_fencing_mode
     local test_message = 'manual election helper promote error'
     inject_promote_error(g.leader, test_message)
 
@@ -456,6 +457,7 @@ g.test_switch_to_manual_rolls_back_after_promote_error_and_retries = function()
     assert_cluster_is_off()
 
     restore_promote(g.leader)
+    assert_cluster_fencing_mode(fencing_mode)
 
     res = call_switch_to_manual(g.leader)
     t.assert_equals(res, {
@@ -464,6 +466,49 @@ g.test_switch_to_manual_rolls_back_after_promote_error_and_retries = function()
     })
 
     assert_cluster_is_manual()
+end
+
+g.test_rollback_preserves_local_change_before_switch = function()
+    g.leader:exec(function()
+        local switch = _G.__cartridge_failover_switch_to_manual_election_mode
+        rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', function()
+            rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', switch)
+            -- Simulate a user change while the leader is contacting its peers.
+            box.cfg{election_fencing_mode = 'strict'}
+            return switch()
+        end)
+    end)
+    inject_promote_error(g.leader, 'force rollback')
+    local res = call_switch_to_manual(g.leader)
+    restore_promote(g.leader)
+    t.assert_equals(res.ok, nil)
+    t.assert_str_contains(res.err, 'force rollback')
+    assert_cluster_is_off()
+    t.assert_equals(get_state(g.leader).election_fencing_mode, 'strict')
+end
+
+g.test_rollback_skips_unchanged_local_instance = function()
+    g.leader:exec(function()
+        local switch = _G.__cartridge_failover_switch_to_manual_election_mode
+        rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', function()
+            rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', switch)
+            -- Another fiber has already applied the target settings.
+            box.cfg{election_mode = 'manual', election_fencing_mode = 'off'}
+            return switch()
+        end)
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            box.cfg{election_fencing_mode = 'soft'}
+            error('force rollback')
+        end)
+    end)
+
+    assert_switch_fails(g.leader, 'force rollback')
+    t.assert_equals(get_state(g.leader).election_mode, 'manual')
+    t.assert_equals(get_state(g.leader).election_fencing_mode, 'soft')
+    t.assert_equals(get_state(g.replica_1).election_mode, 'off')
+    t.assert_equals(get_state(g.replica_2).election_mode, 'off')
 end
 
 g.test_switch_to_manual_rolls_back_after_peer_switch_error = function()
