@@ -42,6 +42,9 @@ Fixed
 
 - On failed migration to manual election mode, restore the local election
   settings in effect immediately before the switch.
+- Retry promotion in manual election mode when the appointed leader
+  lacks an election quorum. The instance can become writable once
+  quorum returns without another appointment.
 
 -------------------------------------------------------------------------------
 [2.18.1] - 2026-09-16
