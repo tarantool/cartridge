@@ -62,9 +62,7 @@ local function setup_cluster(g, opts)
     S2 = g.cluster:server('storage-2')
     S3 = g.cluster:server('storage-3')
 
-    if g == g_stateboard then
-        R1.env.TARANTOOL_LOG = fio.pathjoin(R1.workdir, 'router.log')
-    end
+    R1.env.TARANTOOL_LOG = fio.pathjoin(R1.workdir, 'router.log')
     g.cluster:start()
     R1:eval([[
         local vars = require('cartridge.vars').new('cartridge.roles.coordinator')
@@ -372,6 +370,147 @@ function g_stateboard.test_rejected_candidate()
     R1:eval([[require('membership').set_payload('state', 'RolesConfigured')]])
     t.assert(ok, err)
 end
+
+add('test_no_electable_candidates', function(g)
+    local function set_electable(electable)
+        local fn = electable and 'set_electable_servers' or 'set_unelectable_servers'
+        R1:exec(function(fn, instance_uuid)
+            local t = require('luatest')
+            t.assert(require('cartridge.lua-api.topology')[fn]({instance_uuid}))
+        end, {fn, router_1_uuid})
+    end
+
+    local ok, err = pcall(function()
+        set_electable(false)
+        helpers.retrying({}, function()
+            t.assert(R1:grep_log('reason=no_electable_instances'))
+            t.assert_equals(t.assert(g.client:get_session():get_leaders())[router_uuid], nil)
+        end)
+
+        S1:eval([[require('membership').set_payload('state', 'OperationError')]])
+        helpers.retrying({}, function()
+            local leaders = t.assert(g.client:get_session():get_leaders())
+            t.assert_equals(leaders[router_uuid], nil)
+            t.assert_equals(leaders[storage_uuid], storage_2_uuid)
+        end)
+    end)
+    S1:eval([[require('membership').set_payload('state', 'RolesConfigured')]])
+    set_electable(true)
+    t.assert(ok, err)
+
+    helpers.retrying({}, function()
+        t.assert_equals(t.assert(g.client:get_session():get_leaders())[router_uuid], router_1_uuid)
+    end)
+end)
+
+add('test_manual_appointment_after_automatic_decision', function(g)
+    local order = R1:exec(function(rs, old_leader, automatic_leader, manual_leader)
+        local fiber = require('fiber')
+        local coordinator = require('cartridge').service_get('failover-coordinator')
+        local vars = require('cartridge.vars').new('cartridge.roles.coordinator')
+        local session = vars.client.session
+        local healthcheck = vars.healthcheck
+        local set_leaders = session.set_leaders
+        local paused = fiber.channel(1)
+        local resume = fiber.channel(1)
+        local published = fiber.channel(2)
+        local order = {}
+
+        session.set_leaders = function(self, updates)
+            for _, update in ipairs(updates) do
+                if update[1] == rs then
+                    if update[2] == automatic_leader then
+                        paused:put(true)
+                        assert(resume:get(5), 'Automatic appointment was not resumed')
+                    end
+                    table.insert(order, update[2])
+                    local ok, err = set_leaders(self, updates)
+                    published:put({ok, err}, 0)
+                    return ok, err
+                end
+            end
+            return set_leaders(self, updates)
+        end
+        vars.healthcheck = function(members, uuid)
+            return uuid ~= old_leader and healthcheck(members, uuid)
+        end
+
+        local ok, err = pcall(function()
+            vars.membership_notification:broadcast()
+            assert(paused:get(5), 'Automatic appointment did not pause')
+
+            local manual = fiber.channel(1)
+            fiber.create(function()
+                manual:put({coordinator.appoint_leaders({[rs] = manual_leader})}, 0)
+            end)
+            resume:put(true)
+
+            local result = assert(manual:get(5), 'Manual appointment did not finish')
+            assert(result[1], result[2])
+            for _ = 1, 2 do
+                local result = assert(published:get(5), 'Appointment was not published')
+                assert(result[1], result[2])
+            end
+        end)
+
+        vars.healthcheck = healthcheck
+        session.set_leaders = set_leaders
+        assert(ok, err)
+        return order
+    end, {storage_uuid, storage_1_uuid, storage_2_uuid, storage_3_uuid})
+
+    t.assert_equals(order, {storage_2_uuid, storage_3_uuid})
+    t.assert_equals(g.client:get_session():get_leaders()[storage_uuid], storage_3_uuid)
+end)
+
+local unrelated_replicaset_uuid = helpers.uuid('c')
+
+function g_stateboard.test_cleanup_after_failed_manual_appointment(g)
+    R1:exec(function(rs, instances, unrelated_rs)
+        local fiber = require('fiber')
+        local t = require('luatest')
+        local topology = require('cartridge.lua-api.topology')
+        local coordinator = require('cartridge').service_get('failover-coordinator')
+        local vars = require('cartridge.vars').new('cartridge.roles.coordinator')
+        local session = vars.client.session
+        local set_leaders = session.set_leaders
+        local config = fiber.channel(1)
+        local timeout = 'Injected set_leaders timeout'
+
+        t.assert(session:set_leaders({{unrelated_rs, instances[1]}}))
+        session.set_leaders = function(self)
+            self.set_leaders = set_leaders
+            fiber.create(function()
+                config:put({topology.set_unelectable_servers(instances)})
+            end)
+            t.helpers.retrying({}, function()
+                t.assert_equals(vars.topology_cfg.servers[instances[1]].electable, false)
+            end)
+            return nil, timeout
+        end
+
+        local ok, err = coordinator.appoint_leaders({[rs] = instances[2]})
+        t.assert_equals(ok, nil)
+        t.assert_covers(err, {err = timeout})
+        t.assert_not(session:is_alive())
+        local result = t.assert(config:get(5), 'Topology change did not finish')
+        t.assert(result[1], result[2])
+    end, {storage_uuid, {storage_1_uuid, storage_2_uuid, storage_3_uuid}, unrelated_replicaset_uuid})
+
+    helpers.retrying({}, function()
+        local leaders = t.assert(g.client:get_session():get_leaders())
+        t.assert_equals(leaders[storage_uuid], nil)
+        t.assert_equals(leaders[unrelated_replicaset_uuid], storage_1_uuid)
+    end)
+end
+
+g_stateboard.after_test('test_cleanup_after_failed_manual_appointment', function(g)
+    t.assert(g.client:get_session():delete_replicasets({unrelated_replicaset_uuid}))
+    R1:exec(function(instances)
+        local t = require('luatest')
+        t.assert(require('cartridge.lua-api.topology').set_electable_servers(instances))
+    end, {{storage_1_uuid, storage_2_uuid, storage_3_uuid}})
+end)
 
 add('test_leader_restart', function(g)
     -----------------------------------------------------

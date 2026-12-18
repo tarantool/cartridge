@@ -157,9 +157,7 @@ local function delete_replicasets(session, replicasets)
     local new_leaders = table.copy(session.leaders)
 
     for _, replicaset_uuid in ipairs(replicasets) do
-        if new_leaders[replicaset_uuid] == nil then
-            new_leaders[replicaset_uuid] = nil
-        end
+        new_leaders[replicaset_uuid] = nil
     end
 
     if session._set_leaders_mutex == nil then

@@ -18,6 +18,7 @@ vars:new('membership_notification', membership.subscribe())
 vars:new('connect_fiber', nil)
 vars:new('topology_cfg', nil)
 vars:new('client', nil)
+vars:new('pending_appointments_cleanup', {})
 vars:new('options', {
     RECONNECT_PERIOD = 5,
     IMMUNITY_TIMEOUT = 15,
@@ -47,6 +48,7 @@ local DECISION_REASONS = {
     CURRENT_LEADER_HEALTHY = 'current_leader_healthy',
     FIRST_APPOINTMENT = 'first_appointment',
     NEW_LEADER_SELECTED = 'new_leader_selected',
+    NO_ELECTABLE_INSTANCES = 'no_electable_instances',
     NO_HEALTHY_CANDIDATES = 'no_healthy_candidates',
 }
 
@@ -101,7 +103,8 @@ end
 --
 -- @function make_decision
 -- @local
--- @tparam table ctx The failover context table (must include .members and .decisions)
+-- @tparam table members Membership snapshot
+-- @tparam table decisions Last committed decisions
 -- @tparam string replicaset_uuid UUID of the replicaset
 --
 -- @treturn[1] table decision The decision table with `leader` and `immunity` fields
@@ -111,21 +114,22 @@ end
 --       * DECISION_REASONS.CURRENT_LEADER_HEALTHY
 --       * DECISION_REASONS.FIRST_APPOINTMENT
 --       * DECISION_REASONS.NEW_LEADER_SELECTED
+--       * DECISION_REASONS.NO_ELECTABLE_INSTANCES
 --       * DECISION_REASONS.NO_HEALTHY_CANDIDATES
 --   - info.checked (number): Number of candidates actually checked
 --   - info.rejected (optional string): Rejection reasons when no candidate is healthy
 --
 -- @treturn[2] nil
 -- @treturn[2] table info Same as above
-local function make_decision(ctx, replicaset_uuid)
-    checks({members = 'table', decisions = 'table'}, 'string')
+local function make_decision(members, decisions, replicaset_uuid)
+    checks('table', 'table', 'string')
 
-    local current_decision = ctx.decisions[replicaset_uuid]
+    local current_decision = decisions[replicaset_uuid]
     if current_decision ~= nil then
         local current_leader_uuid = current_decision.leader
         local current_leader = vars.topology_cfg.servers[current_leader_uuid]
         if topology.electable(current_leader_uuid, current_leader)
-            and vars.healthcheck(ctx.members, current_leader_uuid) then
+            and vars.healthcheck(members, current_leader_uuid) then
             return nil, {
                 reason = DECISION_REASONS.CURRENT_LEADER_HEALTHY,
                 checked = CHECKED_NONE,
@@ -141,13 +145,18 @@ local function make_decision(ctx, replicaset_uuid)
     local candidates = topology.get_leaders_order(
         vars.topology_cfg, replicaset_uuid
     )
+    if candidates[1] == nil then
+        return nil, {
+            reason = DECISION_REASONS.NO_ELECTABLE_INSTANCES,
+            checked = CHECKED_NONE,
+        }
+    end
 
     if current_decision == nil then
         -- This is a case when new replicaset is created.
         -- First appointment is always made according to `topology_cfg`
         -- without regard to the healthcheck
         local decision = pack_decision(candidates[1])
-        ctx.decisions[replicaset_uuid] = decision
         return decision, {
             reason = DECISION_REASONS.FIRST_APPOINTMENT,
             checked = CHECKED_FIRST,
@@ -158,10 +167,9 @@ local function make_decision(ctx, replicaset_uuid)
     local rejected = {}
     for _, instance_uuid in ipairs(candidates) do
         checked_count = checked_count + 1
-        local healthy, reason = vars.healthcheck(ctx.members, instance_uuid)
+        local healthy, reason = vars.healthcheck(members, instance_uuid)
         if healthy then
             local decision = pack_decision(instance_uuid)
-            ctx.decisions[replicaset_uuid] = decision
             return decision, {
                 reason = DECISION_REASONS.NEW_LEADER_SELECTED,
                 checked = checked_count,
@@ -177,75 +185,148 @@ local function make_decision(ctx, replicaset_uuid)
     }
 end
 
+local function with_appointments_lock(session, fn, ...)
+    local lock = session.ctx.appointments_lock
+    lock:put(true)
+    local result, err = CoordinatorError:pcall(fn, session, ...)
+    lock:get()
+    return result, err
+end
+
+local function reconcile_appointments(session, topology_cfg)
+    local ctx = session.ctx
+    if ctx.reconciled_topology == topology_cfg then
+        return true
+    end
+
+    local candidates = table.copy(vars.pending_appointments_cleanup)
+    for replicaset_uuid in pairs(ctx.decisions) do
+        if topology_cfg.replicasets[replicaset_uuid] ~= nil then
+            candidates[replicaset_uuid] = true
+        end
+    end
+
+    local obsolete = {}
+    for replicaset_uuid in pairs(candidates) do
+        if topology_cfg.replicasets[replicaset_uuid] == nil
+        or #topology.get_leaders_order(topology_cfg, replicaset_uuid) == 0 then
+            table.insert(obsolete, replicaset_uuid)
+        end
+    end
+
+    if #obsolete > 0 then
+        log.info('Removing replicasets from state provider: %s', table.concat(obsolete, ', '))
+        local ok, err = session:delete_replicasets(obsolete)
+        if not ok then
+            return nil, err
+        end
+        for _, replicaset_uuid in ipairs(obsolete) do
+            ctx.decisions[replicaset_uuid] = nil
+        end
+    end
+
+    if vars.topology_cfg == topology_cfg then
+        vars.pending_appointments_cleanup = {}
+    end
+    ctx.reconciled_topology = topology_cfg
+    return true
+end
+
+local function publish_decisions(session)
+    if not session:is_locked() then
+        return nil, CoordinatorError:new('No active coordinator session')
+    end
+
+    local topology_cfg = vars.topology_cfg
+    local ok, err = reconcile_appointments(session, topology_cfg)
+    if not ok then
+        return nil, err
+    end
+    if topology_cfg ~= vars.topology_cfg then
+        return fiber.clock()
+    end
+
+    local ctx = session.ctx
+    log.info('Making decisions')
+    local members = membership.members()
+
+    local updates = {}
+    local decisions = {}
+    for replicaset_uuid, replicaset in pairs(topology_cfg.replicasets) do
+        local prev = ctx.decisions[replicaset_uuid]
+        local decision, info = make_decision(members, ctx.decisions, replicaset_uuid)
+        local prev_leader_uuid = prev ~= nil and prev.leader ~= nil and prev.leader or 'none'
+
+        if decision ~= nil then
+            table.insert(updates, {replicaset_uuid, decision.leader})
+            decisions[replicaset_uuid] = decision
+            log.warn(
+                'Replicaset %s%s: proposing leader %s, previous leader %s (reason=%s, checked=%d)',
+                replicaset_uuid,
+                replicaset.alias ~= nil and '(' .. replicaset.alias .. ')' or '',
+                describe(decision.leader),
+                describe(prev_leader_uuid),
+                info.reason,
+                info.checked
+            )
+        elseif info.reason ~= DECISION_REASONS.CURRENT_LEADER_HEALTHY then
+            log.warn(
+                'Replicaset %s%s: no appointment made (reason=%s, checked=%d)%s',
+                replicaset_uuid,
+                replicaset.alias ~= nil and '(' .. replicaset.alias .. ')' or '',
+                info.reason,
+                info.checked,
+                info.rejected and ' rejected=[' .. info.rejected .. ']' or ''
+            )
+        end
+    end
+
+    local now = fiber.clock()
+    if next(updates) ~= nil then
+        for _, update in ipairs(updates) do
+            session:set_vclockkeeper(update[1], update[2], nil)
+        end
+
+        local ok, err = session:set_leaders(updates)
+        if ok == nil then
+            return nil, err
+        end
+        for replicaset_uuid, decision in pairs(decisions) do
+            ctx.decisions[replicaset_uuid] = decision
+        end
+        log.info('Committed %d automatic appointments', #updates)
+    end
+    return now
+end
+
 local function control_loop(session)
     checks('stateboard_session|etcd2_session')
     local ctx = assert(session.ctx)
 
     while true do
-        log.info('Making decisions')
+        local topology_cfg = vars.topology_cfg
+        local now, err = with_appointments_lock(session, publish_decisions)
+        if now == nil then
+            fiber.testcancel()
+            log.error('%s', err)
+            return
+        end
 
-        ctx.members = membership.members()
-
-        local updates = {}
-
-        for replicaset_uuid, replicaset in pairs(vars.topology_cfg.replicasets) do
-            local prev = ctx.decisions[replicaset_uuid]
-            local decision, info = make_decision(ctx, replicaset_uuid)
-            local prev_leader_uuid = prev ~= nil and prev.leader ~= nil and prev.leader or 'none'
-
-            if decision ~= nil then
-                table.insert(updates, {replicaset_uuid, decision.leader})
-                log.warn(
-                    'Replicaset %s%s: appoint new leader %s, previous leader %s (reason=%s, checked=%d)',
-                    replicaset_uuid,
-                    replicaset.alias ~= nil and '(' .. replicaset.alias .. ')' or '',
-                    describe(decision.leader),
-                    describe(prev_leader_uuid),
-                    info.reason,
-                    info.checked
-                )
-            else
-                if info.reason ~= DECISION_REASONS.CURRENT_LEADER_HEALTHY then
-                    log.warn(
-                        'Replicaset %s%s: no appointment made (reason=%s, checked=%d)%s',
-                        replicaset_uuid,
-                        replicaset.alias ~= nil and '(' .. replicaset.alias .. ')' or '',
-                        info.reason,
-                        info.checked,
-                        info.rejected and ' rejected=[' .. info.rejected .. ']' or ''
-                    )
+        -- A topology update can broadcast while a provider call is in flight.
+        if topology_cfg == vars.topology_cfg then
+            local next_moment = math.huge
+            for _, decision in pairs(ctx.decisions) do
+                if (decision.immunity >= now)
+                and (decision.immunity < next_moment)
+                then
+                    next_moment = decision.immunity
                 end
             end
+
+            assert(next_moment >= now)
+            log.info('Wait membership notifications')
+            vars.membership_notification:wait(next_moment - now)
         end
-
-        local now = fiber.clock()
-        if next(updates) ~= nil then
-            for _, update in ipairs(updates) do
-                session:set_vclockkeeper(update[1], update[2], nil)
-            end
-
-            local ok, err = session:set_leaders(updates)
-            if ok == nil then
-                -- don't log an error in case the fiber was cancelled
-                fiber.testcancel()
-
-                log.error('%s', err)
-                break
-            end
-        end
-
-        local next_moment = math.huge
-        for _, decision in pairs(ctx.decisions) do
-            if (decision.immunity >= now)
-            and (decision.immunity < next_moment)
-            then
-                next_moment = decision.immunity
-            end
-        end
-
-        assert(next_moment >= now)
-        log.info('Wait membership notifications')
-        vars.membership_notification:wait(next_moment - now)
         fiber.testcancel()
     end
 end
@@ -286,8 +367,8 @@ local function take_control(client)
     end
 
     local ctx = {
-        members = nil,
-        decisions = {}
+        decisions = {},
+        appointments_lock = fiber.channel(1),
     }
     for replicaset_uuid, leader_uuid in pairs(leaders) do
         ctx.decisions[replicaset_uuid] = pack_decision(leader_uuid)
@@ -349,10 +430,12 @@ local function stop()
         vars.client:drop_session()
         vars.client = nil
     end
+    vars.pending_appointments_cleanup = {}
 end
 
 local function apply_config(conf, _)
     local old_topology = vars.topology_cfg
+    local old_client = vars.client
     vars.topology_cfg = conf.topology
     local failover_cfg = topology.get_failover_params(conf.topology)
 
@@ -418,30 +501,12 @@ local function apply_config(conf, _)
         vars.connect_fiber:name('failover-take-control')
     end
 
-    if old_topology ~= nil then
-        local rs_expelled = {}
-
-        for rs_uuid, _ in pairs(old_topology.replicasets) do
-            if vars.topology_cfg.replicasets[rs_uuid] == nil
-            or vars.topology_cfg.replicasets[rs_uuid].master == nil
-            or #vars.topology_cfg.replicasets[rs_uuid].master == 0
-            then
-                if vars.client.session.ctx ~= nil
-                and vars.client.session.ctx.decisions ~= nil
-                then
-                    vars.client.session.ctx.decisions[rs_uuid] = nil
-                end
-                if vars.client.session.leaders ~= nil then
-                    vars.client.session.leaders[rs_uuid] = nil
-                end
-                table.insert(rs_expelled, rs_uuid)
+    if old_client == vars.client and old_topology ~= nil then
+        for replicaset_uuid in pairs(old_topology.replicasets) do
+            local replicaset = conf.topology.replicasets[replicaset_uuid]
+            if replicaset == nil or replicaset.master == nil or #replicaset.master == 0 then
+                vars.pending_appointments_cleanup[replicaset_uuid] = true
             end
-        end
-
-        if #rs_expelled > 0 then
-            log.info('Removing replicasets from state provider:')
-            log.info(rs_expelled)
-            vars.client.session:delete_replicasets(rs_expelled)
         end
     end
     vars.membership_notification:broadcast()
@@ -456,9 +521,7 @@ end
 -- @treturn[1] boolean true
 -- @treturn[2] nil
 -- @treturn[2] table Error description
-local function appoint_leaders(leaders)
-    checks('table')
-
+local function appoint_leaders_impl(session, leaders)
     local servers = vars.topology_cfg.servers
     local replicasets = vars.topology_cfg.replicasets
 
@@ -471,7 +534,6 @@ local function appoint_leaders(leaders)
         return nil, AppointmentError:new("No state provider configured")
     end
 
-    local session = vars.client.session
     if session == nil
     or session.ctx == nil
     or not session:is_locked()
@@ -490,16 +552,14 @@ local function appoint_leaders(leaders)
 
         local replicaset_alias = _get_replicaset_alias_by_replicaset_uuid(replicaset_uuid)
         log.info(
-            'Replicaset %s%s: appoint new leader %s, previous leader %s (manual)',
+            'Replicaset %s%s: proposing leader %s, previous leader %s (manual)',
             replicaset_uuid,
             replicaset_alias ~= nil and '(' .. replicaset_alias .. ')' or '',
             describe(leader_uuid),
             describe(prev_leader_uuid)
         )
 
-        local decision = pack_decision(leader_uuid)
-        table.insert(updates, {replicaset_uuid, decision.leader})
-        session.ctx.decisions[replicaset_uuid] = decision
+        table.insert(updates, {replicaset_uuid, leader_uuid})
     end
 
     local ok, err = session:set_leaders(updates)
@@ -511,7 +571,21 @@ local function appoint_leaders(leaders)
         )
     end
 
+    for _, update in ipairs(updates) do
+        session.ctx.decisions[update[1]] = pack_decision(update[2])
+    end
+    log.info('Committed %d manual appointments', #updates)
     return true
+end
+
+local function appoint_leaders(leaders)
+    checks('table')
+
+    local session = vars.client and vars.client.session
+    if session == nil or session.ctx == nil then
+        return appoint_leaders_impl(session, leaders)
+    end
+    return with_appointments_lock(session, appoint_leaders_impl, leaders)
 end
 
 return {
