@@ -45,6 +45,10 @@ Fixed
 - Retry promotion in manual election mode when the appointed leader
   lacks an election quorum. The instance can become writable once
   quorum returns without another appointment.
+- Demote manual election leaders on fencing or loss of leadership when
+  enough other replicas are enabled to form a synchronous quorum. This
+  freezes pending synchronous transactions so the old leader cannot roll
+  them back after demotion and cause ``ER_SPLIT_BRAIN`` on reconnection.
 
 -------------------------------------------------------------------------------
 [2.18.1] - 2026-09-16

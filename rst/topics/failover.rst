@@ -221,6 +221,18 @@ Manual election mode is supported only when all of the following are true:
    automatically. If you need fencing in stateful failover, prefer Cartridge
    fencing (``failover.fencing_enabled``).
 
+When Cartridge fencing triggers or another instance is appointed leader,
+setting ``read_only`` alone still lets the old leader confirm or roll back
+pending synchronous transactions. In manual election mode, Cartridge also
+demotes the old leader if enough other enabled replicas are configured to
+form a synchronous quorum. Replicas that cannot be elected still count
+towards this quorum. Demotion freezes the queue until a leader takes it over.
+
+An isolated leader cannot tell whether the other replicas can reach each
+other. Cartridge uses the configured topology to protect pending writes
+even if those replicas are down. In that case the replicaset remains
+read-only until quorum returns, even if the old leader is reappointed.
+
 To migrate a replicaset with restart, set startup configuration on every
 instance of the replicaset:
 

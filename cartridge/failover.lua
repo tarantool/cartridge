@@ -519,6 +519,22 @@ local function synchro_demote()
     end
 end
 
+-- An isolated instance cannot tell whether its peers can reach each other.
+-- Count all enabled peers in the topology, including unelectable replicas.
+local function can_other_replicas_form_quorum()
+    local topology_cfg = vars.clusterwide_config:get_readonly('topology')
+    local servers = topology.get_leaders_order(
+        topology_cfg, vars.replicaset_uuid, nil,
+        {only_enabled = true, only_electable = false}
+    )
+    local other_replicas_count = #servers
+    if utils.table_find(servers, vars.instance_uuid) then
+        other_replicas_count = other_replicas_count - 1
+    end
+    local quorum = box.info.synchro ~= nil and box.info.synchro.quorum or nil
+    return quorum ~= nil and other_replicas_count >= quorum
+end
+
 local function apply_synchro_leadership(retry)
     if vars.cache.is_leader then
         local err, next_retry = synchro_promote(retry)
@@ -527,6 +543,14 @@ local function apply_synchro_leadership(retry)
     end
 
     vars.promotion_pending = false
+    -- read_only alone lets a manual leader roll back pending transactions.
+    -- Demote to freeze the queue until the next PROMOTE.
+    if box.cfg.election_mode == 'manual' and can_other_replicas_form_quorum() then
+        local err = synchro_demote()
+        if err ~= nil then
+            return err, {delay = vars.options.WAITLSN_TIMEOUT}
+        end
+    end
 end
 
 local function constitute_oneself(active_leaders, opts)
