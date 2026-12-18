@@ -20,6 +20,9 @@ Added
   ``crud`` rebalance safe mode enabled.
 - New GraphQL section ``boxinfo.crud`` with the ``safe_mode`` field. It's
   ``null`` if the ``crud`` storage isn't initialized on the instance.
+- In manual election mode, log a warning and report a cluster issue when
+  ``fencing_timeout + fencing_pause`` reaches or exceeds a finite
+  ``replication_synchro_timeout`` with Cartridge fencing enabled.
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Changed
@@ -39,6 +42,16 @@ Fixed
   Tarantool 2.11+ by explicitly setting ``bootstrap_strategy = 'legacy'``.
 - Fixed authentication cookie rejection caused by clock skew of up to
   5 seconds between cluster instances.
+
+- On failed migration to manual election mode, restore the local election
+  settings in effect immediately before the switch.
+- Retry promotion in manual election mode when the appointed leader
+  lacks an election quorum. The instance can become writable once
+  quorum returns without another appointment.
+- Demote manual election leaders on fencing or loss of leadership when
+  enough other replicas are enabled to form a synchronous quorum. This
+  freezes pending synchronous transactions so the old leader cannot roll
+  them back after demotion and cause ``ER_SPLIT_BRAIN`` on reconnection.
 
 -------------------------------------------------------------------------------
 [2.18.1] - 2026-09-16

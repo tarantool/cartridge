@@ -378,6 +378,17 @@ local function list_on_instance(opts)
         })
     end
 
+    local warning = failover.get_fencing_timeout_warning(failover_cfg)
+    if warning ~= nil then
+        table.insert(ret, {
+            level = 'warning',
+            topic = 'failover',
+            instance_uuid = instance_uuid,
+            replicaset_uuid = replicaset_uuid,
+            message = warning,
+        })
+    end
+
     local sync_spaces_list = sync_spaces.spaces_list_str()
     if sync_spaces_list ~= '' and failover.is_leader() and not failover.is_sync_spaces_supported() then
         table.insert(ret, {
