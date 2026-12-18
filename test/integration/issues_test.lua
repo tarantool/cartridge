@@ -983,15 +983,26 @@ function g_disabled.test_sync_spaces_allowed(g)
     end)
 end
 
+local function assert_no_cluster_issues(server)
+    helpers.retrying({}, function()
+        -- GraphQL can return a partial list when an instance fails to respond.
+        local issues, err = server:exec(function()
+            return require('cartridge.issues').list_on_cluster()
+        end)
+        t.assert_equals(err, nil)
+        t.assert_equals(issues, {})
+        t.assert_equals(helpers.list_cluster_issues(server), {})
+    end)
+end
+
 -- Stateful failover without synchro_mode: sync spaces are NOT allowed,
 -- issues are expected
 local g_stateboard_no_synchro = t.group('integration.sync_spaces_issue_failover.stateboard_no_synchro')
 
 local stateboard_client = require('cartridge.stateboard-client')
 
-g_stateboard_no_synchro.before_all(function()
+g_stateboard_no_synchro.before_each(function(g)
     t.skip_if(not helpers.tarantool_version_ge('2.6.1'), 'Sync spaces require Tarantool 2.6.1+')
-    local g = g_stateboard_no_synchro
     g.datadir = fio.tempdir()
 
     g.kvpassword = helpers.random_cookie()
@@ -1065,7 +1076,7 @@ g_stateboard_no_synchro.before_all(function()
     end)
 end)
 
-g_stateboard_no_synchro.after_all(function(g)
+g_stateboard_no_synchro.after_each(function(g)
     g.state_provider:stop()
     fio.rmtree(g.state_provider.workdir)
     g.cluster:stop()
@@ -1108,13 +1119,29 @@ function g_stateboard_no_synchro.test_sync_spaces_prohibited(g)
     end)
 end
 
+function g_stateboard_no_synchro.test_manual_async_spaces_without_synchro(g)
+    t.skip_if(not helpers.tarantool_supports_election_fencing_mode(),
+        'Manual election issue test requires election_fencing_mode support')
+
+    local router = g.cluster.main_server
+    router:exec(function()
+        -- The migration helper requires synchro mode. Use the single-instance router.
+        box.cfg({election_mode = 'manual', election_fencing_mode = 'off'})
+        box.ctl.promote()
+        box.ctl.wait_rw(5)
+        t.assert_equals(box.cfg.election_mode, 'manual')
+        t.assert_not(require('cartridge.failover').is_synchro_mode_enabled())
+        t.assert_not(box.space._schema.is_sync)
+    end)
+    assert_no_cluster_issues(router)
+end
+
 -- Stateful failover with synchro_mode: sync spaces are allowed,
 -- no issues expected
 local g_stateboard_synchro = t.group('integration.sync_spaces_issue_failover.stateboard_synchro')
 
-g_stateboard_synchro.before_all(function()
+g_stateboard_synchro.before_each(function(g)
     t.skip_if(not helpers.tarantool_version_ge('2.6.1'), 'Sync spaces require Tarantool 2.6.1+')
-    local g = g_stateboard_synchro
     g.datadir = fio.tempdir()
 
     g.kvpassword = helpers.random_cookie()
@@ -1188,7 +1215,7 @@ g_stateboard_synchro.before_all(function()
     end)
 end)
 
-g_stateboard_synchro.after_all(function(g)
+g_stateboard_synchro.after_each(function(g)
     g.state_provider:stop()
     fio.rmtree(g.state_provider.workdir)
     g.cluster:stop()
@@ -1219,5 +1246,62 @@ function g_stateboard_synchro.test_sync_spaces_allowed(g)
     server:exec(function()
         box.space.test_sync:drop()
     end)
+end
+
+function g_stateboard_synchro.test_manual_async_spaces(g)
+    t.skip_if(not helpers.tarantool_supports_election_fencing_mode(),
+        'Manual election issue test requires election_fencing_mode support')
+
+    local leader = g.cluster:server('storage-1')
+    local replica = g.cluster:server('storage-2')
+    leader:exec(function()
+        box.ctl.wait_rw(5)
+        assert(require('cartridge.failover').switch_to_manual_election_mode())
+        box.ctl.wait_rw(5)
+        -- Leave only the vshard bucket space asynchronous.
+        for _, tuple in ipairs(box.space._space:select()) do
+            local space = box.space[tuple.id]
+            if not space.is_local and not space.temporary and space.name ~= '_bucket' then
+                space:alter({is_sync = true})
+            end
+        end
+    end)
+
+    local function check_warning(name)
+        local expected = {}
+        for _, server in ipairs({leader, replica}) do
+            table.insert(expected, {
+                level = 'warning',
+                topic = 'failover',
+                instance_uuid = server.instance_uuid,
+                replicaset_uuid = server.replicaset_uuid,
+                message = string.format(
+                    'Space %q is asynchronous. With election_mode="manual" and synchro mode enabled, ' ..
+                    'all replicated spaces should have is_sync=true.', name
+                ),
+            })
+        end
+        helpers.retrying({}, function()
+            t.assert_items_equals(helpers.list_cluster_issues(g.cluster.main_server), expected)
+        end)
+    end
+
+    check_warning('_bucket')
+    leader:exec(function()
+        box.space._bucket:alter({is_sync = true})
+        box.space._schema:alter({is_sync = false})
+    end)
+    check_warning('_schema')
+    leader:exec(function()
+        box.space._schema:alter({is_sync = true})
+        box.schema.space.create('test_async')
+    end)
+    check_warning('test_async')
+    leader:exec(function()
+        box.space.test_async:alter({is_sync = true})
+        box.schema.space.create('test_local', {is_local = true})
+        box.schema.space.create('test_temporary', {temporary = true})
+    end)
+    assert_no_cluster_issues(g.cluster.main_server)
 end
 

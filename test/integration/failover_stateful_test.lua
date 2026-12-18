@@ -316,7 +316,7 @@ add('test_state_provider_restart', function(g)
                 uuid = 'aaaaaaaa-aaaa-0000-0000-000000000001'
             }
         )
-        t.assert_equals(helpers.list_cluster_issues(R1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(R1, g.cluster.servers), {})
     end)
 
     helpers.retrying({}, function()
@@ -357,7 +357,7 @@ add('test_coordinator_restart', function(g)
                 uuid = R1.instance_uuid,
             }
         )
-        t.assert_equals(helpers.list_cluster_issues(R1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(R1, g.cluster.servers), {})
     end)
 end)
 
@@ -594,7 +594,7 @@ add('test_leader_promote', function(g)
 
     g.state_provider:start()
     helpers.retrying({}, function()
-        t.assert_equals(helpers.list_cluster_issues(S1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(S1, g.cluster.servers), {})
     end)
     -------------------------------------------------------
 
@@ -688,7 +688,7 @@ add('test_leaderless', function(g)
     t.assert_equals(S2:eval(q_readonliness), true)
     t.assert_equals(S3:eval(q_readonliness), true)
     t.helpers.retrying({}, function()
-        t.assert_equals(helpers.list_cluster_issues(R1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(R1, g.cluster.servers), {})
     end)
 end)
 
@@ -707,7 +707,7 @@ add('test_issues', function(g)
     ]])
 
     helpers.retrying({}, function()
-        t.assert_items_equals(helpers.list_cluster_issues(R1), {{
+        t.assert_items_equals(helpers.list_issues_with_async_spaces(R1, g.cluster.servers), {{
             level = 'warning',
             topic = 'failover',
             message = "There is no active failover coordinator",
@@ -737,7 +737,7 @@ add('test_issues', function(g)
     })
 
     helpers.retrying({}, function()
-        t.assert_equals(helpers.list_cluster_issues(S1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(S1, g.cluster.servers), {})
     end)
 end)
 
