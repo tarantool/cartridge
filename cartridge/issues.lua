@@ -19,6 +19,8 @@
 -- * warning: "Failover is stuck on ...: Error fetching appointments (...)";
 -- * warning: "Failover is stuck on ...: Failover fiber is dead" -
 --   this is likely a bug;
+-- * warning: an asynchronous replicated space exists in manual election
+--   mode with synchronous replication enabled;
 --
 -- Switchover:
 --
@@ -378,7 +380,7 @@ local function list_on_instance(opts)
         })
     end
 
-    local sync_spaces_list = sync_spaces.spaces_list_str()
+    local sync_spaces_list, async_space = sync_spaces.spaces_list_str()
     if sync_spaces_list ~= '' and failover.is_leader() and not failover.is_sync_spaces_supported() then
         table.insert(ret, {
             level = 'warning',
@@ -391,6 +393,18 @@ local function list_on_instance(opts)
         })
     end
 
+    if box.cfg.election_mode == 'manual' and failover.is_synchro_mode_enabled() and async_space ~= nil then
+        table.insert(ret, {
+            level = 'warning',
+            topic = 'failover',
+            instance_uuid = instance_uuid,
+            replicaset_uuid = replicaset_uuid,
+            message = string.format(
+                'Space %q is asynchronous. With election_mode="manual" and synchro mode enabled, ' ..
+                'all replicated spaces should have is_sync=true.', async_space
+            ),
+        })
+    end
 
     -- It should be a vclockkeeper, but it's not
     if failover.consistency_needed()

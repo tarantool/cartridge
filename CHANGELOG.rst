@@ -16,6 +16,9 @@ Unreleased
 Added
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- Report a cluster warning if any replicated space is asynchronous with
+  ``election_mode="manual"`` and ``enable_synchro_mode=true``. This includes
+  system and vshard spaces and excludes local and temporary spaces.
 - WebUI shows a "safe mode" badge on instances and replica sets with the
   ``crud`` rebalance safe mode enabled.
 - New GraphQL section ``boxinfo.crud`` with the ``safe_mode`` field. It's

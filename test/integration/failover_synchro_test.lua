@@ -102,7 +102,7 @@ end
 
 local function before_each(g)
     h.retrying({timeout = 30}, function()
-        t.assert_equals(h.list_cluster_issues(g.cluster.main_server), {})
+        t.assert_equals(h.list_issues_with_async_spaces(g.cluster.main_server, g.cluster.servers), {})
     end)
     h.retrying({}, function()
         t.assert_equals(get_master(g.cluster, replicaset_uuid), {storage_1_uuid, storage_1_uuid})

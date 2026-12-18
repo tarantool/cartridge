@@ -342,7 +342,8 @@ add('test_expel_instances', function(g)
     assert_replacement_recovered(g, session, server)
 
     helpers.retrying({}, function()
-        t.assert_equals(helpers.list_cluster_issues(g.cluster.main_server), {})
+        local members = {g.cluster:server('core-1'), g.cluster:server('core-2'), server}
+        t.assert_equals(helpers.list_issues_with_async_spaces(g.cluster.main_server, members), {})
     end)
 
     clean_server(server)
