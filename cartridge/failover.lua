@@ -895,6 +895,26 @@ local function validate_manual_election_mode_config(topology_cfg, failover_cfg)
     end
 end
 
+local function get_fencing_timeout_warning(failover_cfg)
+    if failover_cfg.mode == 'stateful'
+    and failover_cfg.fencing_enabled
+    and vars.consistency_needed
+    and box.cfg.election_mode == 'manual'
+    and box.cfg.replication_synchro_timeout < math.huge
+    and failover_cfg.fencing_timeout + failover_cfg.fencing_pause
+        >= box.cfg.replication_synchro_timeout then
+        return string.format(
+            'Stateful failover with election_mode="manual" needs fencing to actuate' ..
+                ' before the synchro queue is rolled back: fencing_timeout (%s)' ..
+                ' + fencing_pause (%s) should be less than' ..
+                ' replication_synchro_timeout (%s)',
+            failover_cfg.fencing_timeout,
+            failover_cfg.fencing_pause,
+            box.cfg.replication_synchro_timeout
+        )
+    end
+end
+
 --- Initialize the failover module.
 -- @function cfg
 -- @local
@@ -1068,6 +1088,11 @@ local function cfg(clusterwide_config, opts)
         vars.fencing_enabled = failover_cfg.fencing_enabled
         vars.fencing_timeout = failover_cfg.fencing_timeout
         vars.fencing_pause = failover_cfg.fencing_pause
+
+        local warning = get_fencing_timeout_warning(failover_cfg)
+        if warning ~= nil then
+            log.warn('%s', warning)
+        end
 
         -- WARNING: implicit yield
         vars.cookie_check_err = nil
@@ -1429,6 +1454,7 @@ return {
     set_options = set_options,
 
     consistency_needed = consistency_needed,
+    get_fencing_timeout_warning = get_fencing_timeout_warning,
     is_vclockkeeper = is_vclockkeeper,
     is_leader = is_leader,
     is_rw = is_rw,

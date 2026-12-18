@@ -20,6 +20,9 @@ Added
   ``crud`` rebalance safe mode enabled.
 - New GraphQL section ``boxinfo.crud`` with the ``safe_mode`` field. It's
   ``null`` if the ``crud`` storage isn't initialized on the instance.
+- In manual election mode, log a warning and report a cluster issue when
+  ``fencing_timeout + fencing_pause`` reaches or exceeds a finite
+  ``replication_synchro_timeout`` with Cartridge fencing enabled.
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Changed
