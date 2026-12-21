@@ -24,7 +24,7 @@ desired cluster topology.
 Versions compatibility and known issues about upgrading
 -------------------------------------------------------------------------------
 
-Cartridge is compatible with Tarantool 1.10 and Tarantool 2.x.
+Cartridge 3.0.0 requires Tarantool 2.11.0 or later in the 2.x series.
 Cartridge doesn't support Tarantool 3.0 and higher.
 
 .. list-table:: Compatibility and known issues
@@ -38,6 +38,12 @@ Cartridge doesn't support Tarantool 3.0 and higher.
      - Tarantool 2.10
      - Tarantool 2.11
      - Additional notes
+   * - Cartridge 3.0.0
+     - \-
+     - \-
+     - \-
+     - \+
+     - Requires ``vshard`` 1.0.0.
    * - Cartridge 2.18.1
      - \+
      - \-

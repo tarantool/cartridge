@@ -12,6 +12,10 @@ and this project adheres to
 Unreleased
 -------------------------------------------------------------------------------
 
+-------------------------------------------------------------------------------
+[3.0.0] - 2026-12-21
+-------------------------------------------------------------------------------
+
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Added
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -25,6 +29,12 @@ Added
 Changed
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- Update ``vshard`` to `1.0.0 <https://github.com/tarantool/vshard/releases/tag/1.0.0>`_.
+  Cartridge now requires Tarantool 2.11.0 or later in the 2.x series.
+  Tarantool 1.10 and 2.10 are no longer supported.
+- During role configuration, the instance stays in ``ConfiguringRoles`` until
+  all ``on_apply_config`` callbacks return. Use the ``state`` argument inside
+  the callback. Waiting for the instance to enter that state blocks configuration.
 - Log automatic leader appointments, leader changes and attempts to call
   ``box.ctl.promote()`` and ``box.ctl.demote()`` at the warning level.
   When no candidate is healthy, the coordinator logs why each was rejected.
@@ -33,8 +43,10 @@ Changed
 Fixed
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+- Omit credentials from the listen addresses returned by ``boxinfo.general.listen``.
+- Check the lock index when releasing the coordinator lock in etcd so that
+  an old session cannot delete a newer session's lock.
 - Report cyclic YAML references when loading clusterwide configuration.
-
 - Fixed the ``replication_connect_quorum`` deprecation warning on
   Tarantool 2.11+ by explicitly setting ``bootstrap_strategy = 'legacy'``.
 - Fixed authentication cookie rejection caused by clock skew of up to
