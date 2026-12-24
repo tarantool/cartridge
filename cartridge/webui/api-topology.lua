@@ -239,6 +239,7 @@ local function get_servers(_, args, info)
     if args.uuid ~= nil then
         -- Turn off optimization for single-instance query
         cache.disable_stat_optimization = true
+        cache.disable_boxinfo_optimization = true
         return {topology.servers[args.uuid]}
     else
         return topology.servers

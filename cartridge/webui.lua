@@ -1,5 +1,6 @@
 local front = require('frontend-core')
 local checks = require('checks')
+local json = require('json')
 
 local vars = require('cartridge.vars').new('cartridge.webui')
 local graphql = require('cartridge.graphql')
@@ -39,6 +40,22 @@ local function init(httpd, opts)
         enforce_root_redirect = opts.enforce_root_redirect,
     })
     front.add('cluster', front_bundle)
+
+    -- Register a fast default 404: the frontend throws on it, hides the
+    -- tab, and bootstrap proceeds. pcall guards against a real migrations
+    -- integration registering the same path itself.
+    pcall(function()
+        httpd:route({
+            path = '/migrations/applied',
+            method = 'GET',
+        }, function()
+            return {
+                status = 404,
+                headers = {['content-type'] = 'application/json'},
+                body = json.encode({error = 'migrations are not configured'}),
+            }
+        end)
+    end)
 
     graphql.add_mutation_prefix('cluster', 'Cluster management')
     graphql.add_callback_prefix('cluster', 'Cluster management')

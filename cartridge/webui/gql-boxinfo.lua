@@ -1,4 +1,5 @@
 local gql_types = require('graphql.types')
+local pool = require('cartridge.pool')
 local lua_api_boxinfo = require('cartridge.lua-api.boxinfo')
 
 local gql_type_error = gql_types.object({
@@ -463,8 +464,33 @@ local boxinfo_schema = {
         }
     }),
     arguments = {},
-    resolve = function(root, _)
-        return lua_api_boxinfo.get_info(root.uri), nil
+    resolve = function(root, _, info)
+        local cache = info.context.request_cache
+
+        -- The batched path relies on cache.topology being populated by the resolver.
+        -- Some query paths boxinfo without walking servers, where cache.topology is nil.
+        -- Fall back to the per-server call so those paths keep working.
+        if cache.topology == nil then
+            return lua_api_boxinfo.get_info(root.uri), nil
+        end
+
+        if cache.servers_boxinfo ~= nil then
+            return cache.servers_boxinfo[root.uri]
+        elseif cache.disable_boxinfo_optimization then
+            return lua_api_boxinfo.get_info(root.uri), nil
+        end
+
+        local uri_list = {}
+        for _, server in ipairs(cache.topology.servers) do
+            table.insert(uri_list, server.uri)
+        end
+
+        local info_map = pool.map_call(
+            '_G.__cluster_admin_get_info', nil, {uri_list = uri_list, timeout = 1}
+        )
+
+        cache.servers_boxinfo = info_map
+        return cache.servers_boxinfo[root.uri]
     end,
 }
 
