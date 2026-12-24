@@ -236,13 +236,20 @@ local function get_servers(_, args, info)
     end
 
     local cache = info.context.request_cache
+    local result
     if args.uuid ~= nil then
-        -- Turn off optimization for single-instance query
         cache.disable_stat_optimization = true
-        return {topology.servers[args.uuid]}
+        result = {topology.servers[args.uuid]}
     else
-        return topology.servers
+        result = topology.servers
     end
+
+    cache.boxinfo_scope = cache.boxinfo_scope or {}
+    for _, server in ipairs(result) do
+        cache.boxinfo_scope[server.uri] = true
+    end
+
+    return result
 end
 
 local function get_replicasets(_, args, info)
@@ -251,11 +258,22 @@ local function get_replicasets(_, args, info)
         return nil, err
     end
 
+    local result
     if args.uuid ~= nil then
-        return {topology.replicasets[args.uuid]}
+        result = {topology.replicasets[args.uuid]}
     else
-        return topology.replicasets
+        result = topology.replicasets
     end
+
+    local cache = info.context.request_cache
+    cache.boxinfo_scope = cache.boxinfo_scope or {}
+    for _, rs in ipairs(result) do
+        for _, srv in ipairs(rs.servers) do
+            cache.boxinfo_scope[srv.uri] = true
+        end
+    end
+
+    return result
 end
 
 local function edit_topology(_, args)

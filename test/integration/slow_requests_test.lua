@@ -17,12 +17,14 @@ g.before_all(function()
         replicasets = {{
             alias = 'main',
             roles = {},
-            servers = 2
+            servers = 4
         }}
     })
     g.cluster:start()
     g.s1 = g.cluster:server('main-1')
     g.s2 = g.cluster:server('main-2')
+    g.s3 = g.cluster:server('main-3')
+    g.s4 = g.cluster:server('main-4')
 end)
 
 g.after_all(function()
@@ -52,12 +54,65 @@ local function graphql_bench(srv, args)
     return t2 - t1, resp
 end
 
+g.after_test('test_boxinfo', function()
+    g.s3.process:kill('CONT')
+end)
+
 function g.test_boxinfo()
-    local time, resp = graphql_bench(g.s1, {
-        query = '{servers {boxinfo {general {pid}}}}',
+    -- s2 is already paused by before_each. Keep s1 and one remote peer alive.
+    g.s3.process:kill('STOP')
+
+    -- The WebUI requests boxinfo through both paths on a statistics refresh.
+    -- Two stalled peers would cost four one-second timeouts without batching.
+    local query = [[{
+        servers { uuid boxinfo { general { instance_uuid } } }
+        replicasets { servers { uuid boxinfo { general { instance_uuid } } } }
+    }]]
+
+    local function available(server)
+        local uuid = server.instance_uuid
+        return {uuid = uuid, boxinfo = {general = {instance_uuid = uuid}}}
+    end
+
+    local function check_boxinfo(expected)
+        local time, resp = graphql_bench(g.s1, {query = query})
+        helpers.assert_le(time, g.expected_request_time)
+        t.assert_items_equals(resp.data.servers, expected)
+        t.assert_equals(#resp.data.replicasets, 1)
+        t.assert_items_equals(resp.data.replicasets[1].servers, expected)
+    end
+
+    local degraded = {
+        available(g.s1),
+        {uuid = g.s2.instance_uuid, boxinfo = box.NULL},
+        {uuid = g.s3.instance_uuid, boxinfo = box.NULL},
+        available(g.s4),
+    }
+    check_boxinfo(degraded)
+    check_boxinfo(degraded) -- Refresh while both peers are still unresponsive.
+
+    g.s2.process:kill('CONT')
+    g.s3.process:kill('CONT')
+    t.helpers.retrying({}, function()
+        check_boxinfo({available(g.s1), available(g.s2), available(g.s3), available(g.s4)})
+    end)
+end
+
+function g.test_boxinfo_local_iproto_unavailable()
+    -- The querying instance (s1) can't reach itself over the network.
+    -- Its own boxinfo must still resolve in-process, not depend on this.
+    g.s1:eval('box.cfg({listen = box.NULL})')
+
+    local _, resp = graphql_bench(g.s1, {
+        query = '{servers {uuid boxinfo {general {instance_uuid}}}}',
     })
-    helpers.assert_le(time, 2)
-    t.assert_equals(#resp.data.servers, 2)
+    local by_uuid = {}
+    for _, srv in ipairs(resp.data.servers) do
+        by_uuid[srv.uuid] = srv
+    end
+    t.assert_equals(by_uuid[g.s1.instance_uuid].boxinfo.general.instance_uuid, g.s1.instance_uuid)
+
+    g.s1:eval('box.cfg({listen = ...})', {g.s1.net_box_port})
 end
 
 function g.test_stat()
