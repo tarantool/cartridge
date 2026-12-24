@@ -4,6 +4,7 @@
 --
 -- @module cartridge.pool
 
+local membership = require('membership')
 local uri_lib = require('uri')
 local fiber = require('fiber')
 local checks = require('checks')
@@ -105,6 +106,13 @@ local function connect(uri, opts)
     or conn.state == 'closed'
     or conn.space == nil and opts.fetch_schema
     then
+        local member = membership.members()[uri]
+        if member ~= nil and member.status ~= 'alive'
+            and opts.wait_connected ~= false
+        then
+            return nil, NetboxConnectError:new('%q: member is %s', uri, member.status)
+        end
+
         -- concurrent part, won't yeild
         local _uri, err = format_uri(uri)
         if err ~= nil then
