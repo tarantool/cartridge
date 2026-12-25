@@ -187,7 +187,7 @@ local function before_each(g)
     t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}))
 
     helpers.retrying({}, function()
-        t.assert_equals(helpers.list_cluster_issues(A1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(A1, g.cluster.servers), {})
     end)
 end
 
@@ -364,7 +364,7 @@ add('test_2pc_forceful', function(g)
     t.assert_equals(B1:eval(q_readonliness), true)
     t.assert_equals(B1:eval(q_is_vclockkeeper), false)
     t.assert_items_equals(
-        helpers.list_cluster_issues(B1),
+        helpers.list_issues_with_async_spaces(B1, g.cluster.servers),
         {{
             level = "warning",
             topic = "switchover",
@@ -429,7 +429,7 @@ local function test_promotion_forceful(g, opts)
     -- Revert all hacks in fixtures
     B1.process:kill('CONT')
     helpers.retrying({}, function()
-        t.assert_equals(helpers.list_cluster_issues(A1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(A1, g.cluster.servers), {})
     end)
 end
 
@@ -479,7 +479,7 @@ add('test_promotion_abortion', function(g)
         instance_uuid = uB1,
     })
     t.assert_items_equals(
-        helpers.list_cluster_issues(A1),
+        helpers.list_issues_with_async_spaces(A1, g.cluster.servers),
         {{
             level = "warning",
             topic = "switchover",
@@ -553,7 +553,7 @@ add('test_promotion_late', function(g)
         instance_uuid = uB1,
     })
     t.assert_items_equals(
-        helpers.list_cluster_issues(A1),
+        helpers.list_issues_with_async_spaces(A1, g.cluster.servers),
         {{
             level = "warning",
             topic = "switchover",
@@ -671,7 +671,7 @@ add('test_enabling', function(g)
     t.assert_equals(B1:eval(q_readonliness), false)
     t.assert_equals(B1:eval(q_is_vclockkeeper), false)
     if helpers.tarantool_version_ge('2.10.0') then
-        local issues = helpers.list_cluster_issues(A1)
+        local issues = helpers.list_issues_with_async_spaces(A1, g.cluster.servers)
         t.assert_str_matches(issues[1].message, "Can't obtain failover coordinator:.*")
         t.assert_equals(issues[1].level, "warning")
         t.assert_str_matches(issues[2].message, "Failover is stuck on.*")
@@ -768,7 +768,7 @@ add('test_enabling', function(g)
         t.assert_equals(B1:eval(q_leadership, {uB}), uB1)
         t.assert_equals(B1:eval(q_readonliness), false)
         t.assert_equals(B1:eval(q_is_vclockkeeper), true)
-        t.assert_equals(helpers.list_cluster_issues(A1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(A1, g.cluster.servers), {})
     end)
 
     -- Revert all hacks in fixtures
@@ -844,7 +844,7 @@ add('test_api', function(g)
     end)
     t.assert_equals(B2:eval(q_is_vclockkeeper), false)
     t.assert_equals(
-        helpers.list_cluster_issues(A1),
+        helpers.list_issues_with_async_spaces(A1, g.cluster.servers),
         {{
             level = "warning",
             topic = "switchover",
@@ -891,7 +891,7 @@ add('test_api', function(g)
     helpers.retrying({}, function()
         t.assert_equals(B2:eval(q_is_vclockkeeper), true)
     end)
-    t.assert_equals(helpers.list_cluster_issues(A1), {})
+    t.assert_equals(helpers.list_issues_with_async_spaces(A1, g.cluster.servers), {})
     local vclockkeeper_data = g.session:get_vclockkeeper(uB)
     if helpers.tarantool_version_ge('2.6.1') then
         -- box.ctl.promote makes a transaction in Tarantool

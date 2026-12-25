@@ -61,6 +61,31 @@ function helpers.list_cluster_issues(server)
     }]]}).data.cluster.issues
 end
 
+-- Manual failover tests use the default asynchronous system spaces.
+-- Check their warnings separately from the issues under test.
+function helpers.list_issues_with_async_spaces(server, members)
+    local expected = {}
+    for _, member in ipairs(members) do
+        if member.env and member.env.TARANTOOL_ELECTION_MODE == 'manual' then
+            expected[member.instance_uuid] = member.replicaset_uuid
+        end
+    end
+
+    local issues = helpers.list_cluster_issues(server)
+    for i = #issues, 1, -1 do
+        local issue = issues[i]
+        if issue.level == 'warning' and issue.topic == 'failover'
+        and expected[issue.instance_uuid] == issue.replicaset_uuid
+        and issue.message:match('^Space ".+" is asynchronous%. With election_mode="manual" ' ..
+            'and synchro mode enabled, all replicated spaces should have is_sync=true%.$') then
+            expected[issue.instance_uuid] = nil
+            table.remove(issues, i)
+        end
+    end
+    require('luatest').assert_equals(expected, {}, 'Missing asynchronous space warnings')
+    return issues
+end
+
 function helpers.get_suggestions(server)
     return server:graphql({
         query = [[{

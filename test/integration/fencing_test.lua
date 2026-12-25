@@ -231,7 +231,7 @@ local function before_each(g)
     t.assert(g.session:set_leaders({{uA, uA1}, {uB, uB1}}))
 
     helpers.retrying({}, function()
-        t.assert_equals(helpers.list_cluster_issues(A1), {})
+        t.assert_equals(helpers.list_issues_with_async_spaces(A1, g.cluster.servers), {})
     end)
 end
 

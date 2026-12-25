@@ -127,7 +127,8 @@ local function test_join_third_storage(g)
     end)
 
     helpers.retrying({}, function()
-        t.assert_equals(helpers.list_cluster_issues(g.cluster.main_server), {})
+        local members = {g.cluster.servers[1], g.cluster.servers[2], g.server}
+        t.assert_equals(helpers.list_issues_with_async_spaces(g.cluster.main_server, members), {})
     end)
 end
 
