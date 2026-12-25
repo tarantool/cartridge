@@ -63,6 +63,8 @@ vars:new('consistency_needed', false)
 -- True when the appointed leader must call box.ctl.promote()
 -- to become the actual Tarantool leader.
 vars:new('promote_for_leader_required', false)
+-- An appointment alone does not make the instance a master for roles.
+vars:new('promotion_pending', false)
 vars:new('clusterwide_config')
 vars:new('failover_fiber')
 vars:new('failover_err')
@@ -142,9 +144,9 @@ end
 --- Schedule new reconfigure_all task.
 -- @function schedule_add
 -- @local
-local function schedule_add()
+local function schedule_add(retry)
     schedule_clear()
-    local task = fiber.new(reconfigure_all, vars.cache.active_leaders)
+    local task = fiber.new(reconfigure_all, vars.cache.active_leaders, retry)
     local id = task:id()
     task:name('cartridge.failover.task')
     vars.schedule[id] = task
@@ -457,48 +459,39 @@ end
 local SYNCHRO_PROMOTE_RETRY_ATTEMPTS = 3
 local SYNCHRO_PROMOTE_RETRY_DELAY = 1
 
-local function synchro_promote()
-    local ok, err
-    for attempt = 1, SYNCHRO_PROMOTE_RETRY_ATTEMPTS do
-        if vars.enable_synchro_mode ~= true
-        or vars.mode ~= 'stateful'
-        or not vars.promote_for_leader_required
-        or not vars.cache.is_leader
-        or vars.failover_paused
-        or vars.failover_suppressed
-        or box.ctl.promote == nil
-        then
-            return
-        end
-
-        log.warn('Attempting box.ctl.promote()')
-
-        ok, err = pcall(box.ctl.promote)
-        -- Retry only if interfering promote happened
-        if ok or not err or err.code ~= box.error.INTERFERING_PROMOTE then
-            break
-        end
-
-        -- No need to sleep after last failed attempt
-        if attempt < SYNCHRO_PROMOTE_RETRY_ATTEMPTS then
-            log.warn('Failed to promote (will retry): %s.', err)
-            fiber.sleep(SYNCHRO_PROMOTE_RETRY_DELAY)
-
-            local cancel_ok, cancel_err = pcall(fiber.testcancel)
-            if cancel_ok ~= true then
-                log.error('Fiber was cancelled in synchro_promote')
-                return cancel_err
-            end
-        end
+local function synchro_promote(retry)
+    if vars.enable_synchro_mode ~= true
+    or vars.mode ~= 'stateful'
+    or not vars.promote_for_leader_required
+    or box.ctl.promote == nil then
+        return
     end
 
-    if ok ~= true then
-        log.error('Failed to promote: %s', err or 'unknown')
+    if vars.failover_paused or vars.failover_suppressed then
+        return nil, retry or {delay = vars.options.WAITLSN_TIMEOUT}
+    end
+
+    log.warn('Attempting box.ctl.promote()')
+    local ok, err = pcall(box.ctl.promote)
+    if not ok then
+        err = err or 'unknown'
+        if err.code == box.error.INTERFERING_PROMOTE then
+            local attempts = (retry and retry.attempts or 0) + 1
+            if attempts < SYNCHRO_PROMOTE_RETRY_ATTEMPTS then
+                log.warn('Failed to promote (will retry): %s.', err)
+                return err, {delay = SYNCHRO_PROMOTE_RETRY_DELAY, attempts = attempts}
+            end
+        end
+        log.error('Failed to promote: %s', err)
+        -- A fenced instance may be reappointed before the replicas return.
+        if box.cfg.election_mode == 'manual' and err.code == box.error.NO_ELECTION_QUORUM then
+            return err, {delay = vars.options.WAITLSN_TIMEOUT}
+        end
         return err
     end
 
     ok, err = pcall(fiber.testcancel)
-    if ok ~= true then
+    if not ok then
         log.error('Fiber was cancelled in synchro_promote')
         return err
     end
@@ -522,6 +515,40 @@ local function synchro_demote()
         if ok ~= true then
             log.error('Fiber was cancelled in synchro_demote')
             return err
+        end
+    end
+end
+
+-- An isolated instance cannot tell whether its peers can reach each other.
+-- Count all enabled peers in the topology, including unelectable replicas.
+local function can_other_replicas_form_quorum()
+    local topology_cfg = vars.clusterwide_config:get_readonly('topology')
+    local servers = topology.get_leaders_order(
+        topology_cfg, vars.replicaset_uuid, nil,
+        {only_enabled = true, only_electable = false}
+    )
+    local other_replicas_count = #servers
+    if utils.table_find(servers, vars.instance_uuid) then
+        other_replicas_count = other_replicas_count - 1
+    end
+    local quorum = box.info.synchro ~= nil and box.info.synchro.quorum or nil
+    return quorum ~= nil and other_replicas_count >= quorum
+end
+
+local function apply_synchro_leadership(retry)
+    if vars.cache.is_leader then
+        local err, next_retry = synchro_promote(retry)
+        vars.promotion_pending = err ~= nil or next_retry ~= nil
+        return err, next_retry
+    end
+
+    vars.promotion_pending = false
+    -- read_only alone lets a manual leader roll back pending transactions.
+    -- Demote to freeze the queue until the next PROMOTE.
+    if box.cfg.election_mode == 'manual' and can_other_replicas_form_quorum() then
+        local err = synchro_demote()
+        if err ~= nil then
+            return err, {delay = vars.options.WAITLSN_TIMEOUT}
         end
     end
 end
@@ -646,22 +673,26 @@ local function constitute_oneself(active_leaders, opts)
     return true
 end
 
-function reconfigure_all(active_leaders)
+function reconfigure_all(active_leaders, retry)
     local confapplier = require('cartridge.confapplier')
-::start_over::
-
-    local t1 = fiber.clock()
-    -- WARNING: implicit yield
-    local ok, err = constitute_oneself(active_leaders, {
-        timeout = vars.options.WAITLSN_TIMEOUT,
-    })
-    fiber.testcancel()
-    local t2 = fiber.clock()
-
-    if not ok then
+    while retry == nil do
+        local t1 = fiber.clock()
+        -- WARNING: implicit yield
+        local ok, err = constitute_oneself(active_leaders, {
+            timeout = vars.options.WAITLSN_TIMEOUT,
+        })
+        fiber.testcancel()
+        if ok then
+            break
+        end
         log.info("Consistency isn't reached yet: %s", err.err)
-        fiber.sleep(t1 + vars.options.WAITLSN_TIMEOUT - t2)
-        goto start_over
+        fiber.sleep(t1 + vars.options.WAITLSN_TIMEOUT - fiber.clock())
+    end
+
+::retry_leadership::
+    if retry ~= nil then
+        fiber.sleep(retry.delay)
+        fiber.testcancel()
     end
 
     -- WARNING: implicit yield
@@ -678,22 +709,26 @@ function reconfigure_all(active_leaders)
     fiber.self().storage.is_busy = true
     confapplier.set_state('ConfiguringRoles')
 
-    if vars.fencing_enabled
-    and vars.cache.is_leader
-    and vars.consistency_needed
-    then
-        fencing_start()
-    end
-
     local apply_total_start = fiber.clock()
     local ok, err = FailoverError:pcall(function()
-        vars.failover_trigger_cnt = vars.failover_trigger_cnt + 1
-        box.cfg({
-            read_only = not vars.cache.is_rw,
-        })
-        err = synchro_promote()
+        -- A retry belongs to the same appointment. Keep its fencing deadline.
+        if retry == nil then
+            if vars.fencing_enabled and vars.cache.is_leader and vars.consistency_needed then
+                fencing_start()
+            end
+            vars.failover_trigger_cnt = vars.failover_trigger_cnt + 1
+            box.cfg({
+                read_only = not vars.cache.is_rw,
+            })
+        end
+
+        local err
+        err, retry = apply_synchro_leadership(retry)
         if err ~= nil then
             error(err)
+        end
+        if retry ~= nil or active_leaders ~= vars.cache.active_leaders then
+            return
         end
 
         local state = 'RolesConfigured'
@@ -731,10 +766,15 @@ function reconfigure_all(active_leaders)
     local apply_total_elapsed = fiber.clock() - apply_total_start
     if ok then
         log.info('Failover step finished in %.6f sec', apply_total_elapsed)
-    else
+    elseif err ~= nil then
         log.warn('Failover step failed after %.6f sec: %s', apply_total_elapsed, err)
     end
     confapplier.set_state('RolesConfigured')
+    -- A newer appointment supersedes this retry.
+    if retry ~= nil and active_leaders == vars.cache.active_leaders then
+        fiber.self().storage.is_busy = false
+        goto retry_leadership
+    end
 end
 
 --- Lock failover if failover suppressing is on.
@@ -851,6 +891,26 @@ local function validate_manual_election_mode_config(topology_cfg, failover_cfg)
         log.error(
             'Stateful failover with election_mode="manual" should use election_fencing_mode="off"; got %s',
             tostring(box.cfg.election_fencing_mode)
+        )
+    end
+end
+
+local function get_fencing_timeout_warning(failover_cfg)
+    if failover_cfg.mode == 'stateful'
+    and failover_cfg.fencing_enabled
+    and vars.consistency_needed
+    and box.cfg.election_mode == 'manual'
+    and box.cfg.replication_synchro_timeout < math.huge
+    and failover_cfg.fencing_timeout + failover_cfg.fencing_pause
+        >= box.cfg.replication_synchro_timeout then
+        return string.format(
+            'Stateful failover with election_mode="manual" needs fencing to actuate' ..
+                ' before the synchro queue is rolled back: fencing_timeout (%s)' ..
+                ' + fencing_pause (%s) should be less than' ..
+                ' replication_synchro_timeout (%s)',
+            failover_cfg.fencing_timeout,
+            failover_cfg.fencing_pause,
+            box.cfg.replication_synchro_timeout
         )
     end
 end
@@ -1029,6 +1089,11 @@ local function cfg(clusterwide_config, opts)
         vars.fencing_timeout = failover_cfg.fencing_timeout
         vars.fencing_pause = failover_cfg.fencing_pause
 
+        local warning = get_fencing_timeout_warning(failover_cfg)
+        if warning ~= nil then
+            log.warn('%s', warning)
+        end
+
         -- WARNING: implicit yield
         vars.cookie_check_err = nil
         if vars.cache.is_leader and failover_cfg.check_cookie_hash ~= false
@@ -1154,12 +1219,9 @@ local function cfg(clusterwide_config, opts)
     })
 
     vars.mode = failover_cfg.mode
-    err = synchro_promote()
-    if err ~= nil then
-        ApplyConfigError:new(
-            'Unable to promote: %q',
-            err
-        )
+    local _, retry = apply_synchro_leadership()
+    if retry ~= nil and next(vars.schedule) == nil then
+        schedule_add(retry)
     end
 
     local sync_spaces_list = sync_spaces.spaces_list_str()
@@ -1189,7 +1251,7 @@ end
 -- @local
 -- @treturn boolean true / false
 local function is_leader()
-    return vars.cache.is_leader
+    return vars.cache.is_leader and not vars.promotion_pending
 end
 
 --- Check current instance writability.
@@ -1392,6 +1454,7 @@ return {
     set_options = set_options,
 
     consistency_needed = consistency_needed,
+    get_fencing_timeout_warning = get_fencing_timeout_warning,
     is_vclockkeeper = is_vclockkeeper,
     is_leader = is_leader,
     is_rw = is_rw,

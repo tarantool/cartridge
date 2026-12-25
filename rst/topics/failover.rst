@@ -221,6 +221,43 @@ Manual election mode is supported only when all of the following are true:
    automatically. If you need fencing in stateful failover, prefer Cartridge
    fencing (``failover.fencing_enabled``).
 
+When Cartridge fencing triggers or another instance is appointed leader,
+setting ``read_only`` alone still lets the old leader confirm or roll back
+pending synchronous transactions. In manual election mode, Cartridge also
+demotes the old leader if enough other enabled replicas are configured to
+form a synchronous quorum. Replicas that cannot be elected still count
+towards this quorum. Demotion freezes the queue until a leader takes it over.
+
+An isolated leader cannot tell whether the other replicas can reach each
+other. Cartridge uses the configured topology to protect pending writes
+even if those replicas are down. In that case the replicaset remains
+read-only until quorum returns, even if the old leader is reappointed.
+
+Cartridge leaves ``replication_synchro_timeout`` unchanged at startup,
+during runtime migration and on rollback. If you omit the option, Tarantool
+uses its default for the current compatibility settings. You can set the
+option explicitly on each instance in the second argument of
+``cartridge.cfg()`` or change it at runtime with ``box.cfg{}``.
+
+With a finite timeout, the old leader can roll back a transaction before
+demotion even if the new leader has already received it. This can cause
+``ER_SPLIT_BRAIN`` when replication resumes. If you use Cartridge fencing,
+configure ``fencing_timeout + fencing_pause < replication_synchro_timeout``.
+If the sum reaches or exceeds the finite timeout, Cartridge logs a warning
+when it applies the failover configuration. The cluster issue reflects the
+current settings even after a runtime migration or a direct ``box.cfg{}``
+change. These changes alone do not trigger a new log message.
+
+Allow extra time for failure detection, state provider requests and fiber
+scheduling. A transaction may already have spent part of its timeout in
+the queue before isolation, so the inequality alone cannot guarantee
+that demotion happens in time.
+
+.. warning::
+
+   Setting ``replication_synchro_timeout = math.huge`` disables timeout-based
+   rollback. Without a quorum, synchronous writes may wait indefinitely.
+
 To migrate a replicaset with restart, set startup configuration on every
 instance of the replicaset:
 

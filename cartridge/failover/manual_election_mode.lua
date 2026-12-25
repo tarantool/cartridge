@@ -271,10 +271,6 @@ local function switch_to_manual_election_mode()
         return nil, err
     end
 
-    local local_state = {
-        election_mode = box.cfg.election_mode,
-        election_fencing_mode = box.cfg.election_fencing_mode,
-    }
     local peer_states = {}
     for _, server in ipairs(servers_to_switch) do
         if server.uuid ~= vars.instance_uuid then
@@ -325,10 +321,10 @@ local function switch_to_manual_election_mode()
         for index = #changed_servers, 1, -1 do
             local server = changed_servers[index]
             if server.uuid == vars.instance_uuid then
-                local ok, rollback_err = pcall(box.cfg, {
-                    election_mode = server.prev_election_mode,
-                    election_fencing_mode = server.prev_election_fencing_mode,
-                })
+                local ok, rollback_err = _G.__cartridge_failover_rollback_manual_election_mode(
+                    server.prev_election_mode,
+                    server.prev_election_fencing_mode
+                )
                 if ok ~= true then
                     table.insert(rollback_errors, string.format(
                         'local instance %q: %s',
@@ -453,23 +449,22 @@ local function switch_to_manual_election_mode()
         )
     end
 
-    local ok, err = pcall(box.cfg, {
-        election_mode = 'manual',
-        election_fencing_mode = 'off',
-    })
-    if ok ~= true then
+    local res, switch_err = _G.__cartridge_failover_switch_to_manual_election_mode()
+    if res == nil then
         return rollback(string.format(
             'Unable to switch local instance %q to election_mode="manual": %s',
             vars.instance_uuid,
-            err or 'unknown'
+            switch_err or 'unknown'
         ))
     end
 
-    table.insert(changed_servers, {
-        uuid = vars.instance_uuid,
-        prev_election_mode = local_state.election_mode,
-        prev_election_fencing_mode = local_state.election_fencing_mode,
-    })
+    if res.changed then
+        table.insert(changed_servers, {
+            uuid = vars.instance_uuid,
+            prev_election_mode = res.prev_election_mode,
+            prev_election_fencing_mode = res.prev_election_fencing_mode,
+        })
+    end
 
     if box.cfg.election_mode ~= 'manual'
     or box.cfg.election_fencing_mode ~= 'off' then

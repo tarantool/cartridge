@@ -19,6 +19,7 @@ local function get_state(server)
         return {
             election_mode = box.cfg.election_mode or 'off',
             election_fencing_mode = box.cfg.election_fencing_mode,
+            synchro_timeout = box.cfg.replication_synchro_timeout,
             is_leader = failover.is_leader(),
             is_ro = box.info.ro,
             synchro_owner = queue.owner,
@@ -36,6 +37,12 @@ local function call_switch_to_manual(server)
             err = err and tostring(err) or nil,
         }
     end)
+end
+
+local function assert_synchro_timeout(expected)
+    for _, server in ipairs({g.leader, g.replica_1, g.replica_2}) do
+        t.assert_equals(get_state(server).synchro_timeout, expected)
+    end
 end
 
 local function call_switch_to_off(server, opts)
@@ -357,11 +364,18 @@ g.before_each(function()
 end)
 
 g.after_each(function()
+    if g.initial_timeout ~= nil then
+        for _, server in ipairs(g.cluster.servers) do
+            server:eval('box.cfg{replication_synchro_timeout = ...}', {g.initial_timeout})
+        end
+        g.initial_timeout = nil
+    end
     stop_cluster()
 end)
 
 g.test_switch_to_manual_election_mode = function()
     assert_cluster_is_off()
+    local timeout = get_state(g.leader).synchro_timeout
 
     local res = call_switch_to_manual(g.leader)
     t.assert_equals(res, {
@@ -370,10 +384,12 @@ g.test_switch_to_manual_election_mode = function()
     })
 
     assert_cluster_is_manual()
+    assert_synchro_timeout(timeout)
 end
 
 g.test_switch_to_off_election_mode = function()
     assert_cluster_is_off()
+    local timeout = get_state(g.leader).synchro_timeout
 
     local res = call_switch_to_manual(g.leader)
     t.assert_equals(res, {
@@ -382,6 +398,7 @@ g.test_switch_to_off_election_mode = function()
     })
 
     assert_cluster_is_manual()
+    assert_synchro_timeout(timeout)
 
     res = call_switch_to_off(g.leader)
     t.assert_equals(res, {
@@ -391,6 +408,65 @@ g.test_switch_to_off_election_mode = function()
 
     assert_cluster_is_off()
     assert_cluster_fencing_mode('soft')
+    assert_synchro_timeout(timeout)
+end
+
+for name, env in pairs({
+    lua = {TEST_SYNCHRO_TIMEOUT = '37'},
+    lua_default = {TEST_SYNCHRO_TIMEOUT = '5'},
+    env = {TARANTOOL_REPLICATION_SYNCHRO_TIMEOUT = '37'},
+    infinite = {TARANTOOL_REPLICATION_SYNCHRO_TIMEOUT = 'inf'},
+}) do
+    g['test_preserve_synchro_timeout_' .. name] = function()
+        stop_cluster()
+        start_cluster({env = env})
+        local expected = tonumber(env.TEST_SYNCHRO_TIMEOUT or env.TARANTOOL_REPLICATION_SYNCHRO_TIMEOUT)
+        assert_synchro_timeout(expected)
+
+        t.assert_equals(call_switch_to_manual(g.leader).ok, true)
+        assert_synchro_timeout(expected)
+        t.assert_equals(call_switch_to_off(g.leader).ok, true)
+        assert_synchro_timeout(expected)
+    end
+end
+
+g.test_preserve_runtime_synchro_timeout = function()
+    g.initial_timeout = get_state(g.leader).synchro_timeout
+    for _, timeout in ipairs({5, 37, math.huge}) do
+        for _, server in ipairs(g.cluster.servers) do
+            server:eval('box.cfg{replication_synchro_timeout = ...}', {timeout})
+        end
+        t.assert_equals(call_switch_to_manual(g.leader).ok, true)
+        assert_synchro_timeout(timeout)
+        t.assert_equals(call_switch_to_off(g.leader).ok, true)
+        assert_synchro_timeout(timeout)
+    end
+end
+
+g.test_manual_startup_preserves_tarantool_default = function()
+    local default = get_state(g.leader).synchro_timeout
+    stop_cluster()
+    start_cluster({env = {
+        TARANTOOL_ELECTION_MODE = 'manual',
+        TARANTOOL_ELECTION_FENCING_MODE = 'off',
+    }})
+    assert_cluster_is_manual()
+    assert_synchro_timeout(default)
+    t.assert_equals(call_switch_to_off(g.leader).ok, true)
+    assert_synchro_timeout(default)
+end
+
+g.test_preserve_synchro_timeout_started_in_manual = function()
+    stop_cluster()
+    start_cluster({env = {
+        TARANTOOL_ELECTION_MODE = 'manual',
+        TARANTOOL_ELECTION_FENCING_MODE = 'off',
+        TEST_SYNCHRO_TIMEOUT = '37',
+    }})
+    assert_cluster_is_manual()
+    assert_synchro_timeout(37)
+    t.assert_equals(call_switch_to_off(g.leader).ok, true)
+    assert_synchro_timeout(37)
 end
 
 g.test_switch_to_off_converges_manual_and_off_mix = function()
@@ -445,6 +521,8 @@ end
 g.test_switch_to_manual_rolls_back_after_promote_error_and_retries = function()
     assert_cluster_is_off()
 
+    local timeout = get_state(g.leader).synchro_timeout
+    local fencing_mode = get_state(g.leader).election_fencing_mode
     local test_message = 'manual election helper promote error'
     inject_promote_error(g.leader, test_message)
 
@@ -456,6 +534,8 @@ g.test_switch_to_manual_rolls_back_after_promote_error_and_retries = function()
     assert_cluster_is_off()
 
     restore_promote(g.leader)
+    assert_cluster_fencing_mode(fencing_mode)
+    assert_synchro_timeout(timeout)
 
     res = call_switch_to_manual(g.leader)
     t.assert_equals(res, {
@@ -466,9 +546,55 @@ g.test_switch_to_manual_rolls_back_after_promote_error_and_retries = function()
     assert_cluster_is_manual()
 end
 
+g.test_rollback_preserves_local_change_before_switch = function()
+    g.initial_timeout = get_state(g.leader).synchro_timeout
+    g.leader:exec(function()
+        local switch = _G.__cartridge_failover_switch_to_manual_election_mode
+        rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', function()
+            rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', switch)
+            -- Simulate a user change while the leader is contacting its peers.
+            box.cfg{election_fencing_mode = 'strict', replication_synchro_timeout = 37}
+            return switch()
+        end)
+    end)
+    inject_promote_error(g.leader, 'force rollback')
+    local res = call_switch_to_manual(g.leader)
+    restore_promote(g.leader)
+    t.assert_equals(res.ok, nil)
+    t.assert_str_contains(res.err, 'force rollback')
+    assert_cluster_is_off()
+    t.assert_equals(get_state(g.leader).election_fencing_mode, 'strict')
+    t.assert_equals(get_state(g.leader).synchro_timeout, 37)
+end
+
+g.test_rollback_skips_unchanged_local_instance = function()
+    g.leader:exec(function()
+        local switch = _G.__cartridge_failover_switch_to_manual_election_mode
+        rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', function()
+            rawset(_G, '__cartridge_failover_switch_to_manual_election_mode', switch)
+            -- Another fiber has already applied the target settings.
+            box.cfg{election_mode = 'manual', election_fencing_mode = 'off'}
+            return switch()
+        end)
+        local promote = box.ctl.promote
+        rawset(box.ctl, 'promote', function()
+            rawset(box.ctl, 'promote', promote)
+            box.cfg{election_fencing_mode = 'soft'}
+            error('force rollback')
+        end)
+    end)
+
+    assert_switch_fails(g.leader, 'force rollback')
+    t.assert_equals(get_state(g.leader).election_mode, 'manual')
+    t.assert_equals(get_state(g.leader).election_fencing_mode, 'soft')
+    t.assert_equals(get_state(g.replica_1).election_mode, 'off')
+    t.assert_equals(get_state(g.replica_2).election_mode, 'off')
+end
+
 g.test_switch_to_manual_rolls_back_after_peer_switch_error = function()
     assert_cluster_is_off()
 
+    local timeout = get_state(g.leader).synchro_timeout
     local peer_order = get_peer_switch_order(g.leader)
     local failing_peer = g.servers_by_uuid[peer_order[2]]
     local test_message = 'manual election helper peer switch error'
@@ -485,6 +611,7 @@ g.test_switch_to_manual_rolls_back_after_peer_switch_error = function()
     restore_switch_error(failing_peer)
 
     assert_cluster_is_off()
+    assert_synchro_timeout(timeout)
 end
 
 g.test_switch_to_manual_fails_when_called_on_non_leader = function()
