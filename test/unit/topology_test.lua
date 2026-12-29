@@ -6,7 +6,7 @@ local roles = require('cartridge.roles')
 local topology = require('cartridge.topology')
 local confapplier = require('cartridge.confapplier')
 local ClusterwideConfig = require('cartridge.clusterwide-config')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 local pool = require('cartridge.pool')
 
 local t = require('luatest')
@@ -65,29 +65,29 @@ local function check_config(result, raw_new, raw_old)
 end
 
 g.after_each(function ()
-    membership.get_member = g.membership_backup.get_member
-    membership.subscribe = g.membership_backup.subscribe
-    membership.myself = g.membership_backup.myself
+    swim.get_member = g.swim_backup.get_member
+    swim.notification = g.swim_backup.notification
+    swim.self = g.swim_backup.self
 
     pool.connect = g.pool_backup.connect
 end)
 
 function g.mock_package()
-    g.membership_backup.get_member = membership.get_member
-    g.membership_backup.subscribe = membership.subscribe
-    g.membership_backup.myself = membership.myself
+    g.swim_backup.get_member = swim.get_member
+    g.swim_backup.notification = swim.notification
+    g.swim_backup.self = swim.self
 
     g.pool_backup.connect = pool.connect
 
-    package.loaded['membership'].get_member = function(uri)
+    package.loaded['cartridge.swim'].get_member = function(uri)
         return members[uri]
     end
 
-    package.loaded['membership'].myself = function(_)
+    package.loaded['cartridge.swim'].self = function(_)
         return members['localhost:3301']
     end
 
-    package.loaded['membership'].subscribe = function()
+    package.loaded['cartridge.swim'].notification = function()
         return require('fiber').cond()
     end
 
@@ -108,7 +108,7 @@ function g.before_all()
         }
     })
 
-    g.membership_backup = {}
+    g.swim_backup = {}
     g.pool_backup = {}
 
     g.tempdir = fio.tempdir()

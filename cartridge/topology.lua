@@ -7,7 +7,7 @@
 local fun = require('fun')
 local checks = require('checks')
 local errors = require('errors')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 local log = require('log')
 
 local pool = require('cartridge.pool')
@@ -764,7 +764,7 @@ end
 local function validate_availability(topology)
     checks('table')
 
-    local myself = membership.myself()
+    local myself = swim.self()
     local myself_uuid = myself.payload.uuid
     if myself_uuid ~= nil then
         local srv = topology.servers and topology.servers[myself_uuid]
@@ -1049,7 +1049,7 @@ local function refine_servers_uri(topology_cfg)
         error(err, 2)
     end
 
-    local members_fresh = membership.members()
+    local members_fresh = swim.members()
     local members_known = {}
     local ret = {}
 
@@ -1065,15 +1065,13 @@ local function refine_servers_uri(topology_cfg)
     for uuid, uri in pairs(ret) do
         local member = members_known[uri]
 
-        if member ~= nil
-        and (member.status == 'alive' or member.status == 'suspect')
-        then
+        if swim.is_reachable(member) then
             goto continue
         end
 
         for uri, m in pairs(members_fresh) do
             if m.payload.uuid == uuid
-            and (m.status == 'alive' or m.status == 'suspect')
+            and swim.is_reachable(m)
             then
                 members_fresh[uri] = nil
                 ret[uuid] = uri
@@ -1097,9 +1095,9 @@ end
 -- @treturn[2] nil
 -- @treturn[2] table Error description
 local function member_is_healthy(uri, instance_uuid)
-    local member = membership.get_member(uri) or {}
+    local member = swim.get_member(uri) or {}
 
-    if (member.status ~= 'alive' and member.status ~= 'suspect') then
+    if not swim.is_reachable(member) then
         return nil, string.format(
             '%s status is %s',
             uri, member.status
@@ -1148,35 +1146,6 @@ local function cluster_is_healthy()
         if res == nil then
             return nil, err
         end
-    end
-
-    return true
-end
-
---- Send UDP ping to servers missing from membership table.
---
--- @function probe_missing_members
--- @local
--- @tparam table servers
--- @treturn[1] boolean true
--- @treturn[2] nil
--- @treturn[2] table Error description
-local function probe_missing_members(servers)
-    local err = nil
-    for _, _, srv in fun.filter(not_disabled, servers) do
-        if membership.get_member(srv.uri) == nil then
-            local _, _err = membership.probe_uri(srv.uri)
-            if _err ~= nil then
-                err = errors.new(
-                    'ProbeError',
-                    'Probe %q failed: %s', srv.uri, _err
-                )
-            end
-        end
-    end
-
-    if err ~= nil then
-        return nil, err
     end
 
     return true
@@ -1248,7 +1217,6 @@ return {
     member_is_healthy = member_is_healthy,
     cluster_is_healthy = cluster_is_healthy,
     refine_servers_uri = refine_servers_uri,
-    probe_missing_members = probe_missing_members,
 
     find_server_by_uri = find_server_by_uri,
     get_fullmesh_replication = get_fullmesh_replication,

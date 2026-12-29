@@ -171,7 +171,7 @@ function g.test_api()
 
     -- Force spare server discovery
     g.cluster:server('router-1').net_box:call(
-        'package.loaded.membership.probe_uri',
+        'package.loaded.cartridge.admin_probe_server',
         {g.server.advertise_uri}
     )
     local res = g.cluster:server('router-1'):graphql(request)

@@ -33,7 +33,7 @@ local function setup_cluster(g, opts)
         server_command = helpers.entrypoint('srv_basic'),
         cookie = helpers.random_cookie(),
         env = helpers.merge_env({
-            TARANTOOL_SWIM_PROTOCOL_PERIOD_SECONDS = 0.2,
+            TARANTOOL_SWIM_HEARTBEAT_RATE = 0.2,
         }, opts.env or {}),
         replicasets = {
             {
@@ -363,13 +363,13 @@ end)
 
 function g_stateboard.test_rejected_candidate()
     -- The router is the only candidate in its replicaset.
-    R1:eval([[require('membership').set_payload('state', 'OperationError')]])
+    R1:eval([[require('cartridge.swim').set_payload({state = 'OperationError'})]])
     local ok, err = pcall(helpers.retrying, {timeout = 20}, function()
         local line = R1:grep_log('W> .*no appointment made .*reason=no_healthy_candidates.*')
         t.assert_str_contains(line, 'checked=1')
         t.assert_str_contains(line, router_1_uuid .. ': ' .. R1.advertise_uri .. ' state OperationError')
     end)
-    R1:eval([[require('membership').set_payload('state', 'RolesConfigured')]])
+    R1:eval([[require('cartridge.swim').set_payload({state = 'RolesConfigured'})]])
     t.assert(ok, err)
 end
 

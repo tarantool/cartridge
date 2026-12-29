@@ -353,9 +353,9 @@ add('test_failed_no_prime', function(g)
     end)
 
     g.cluster:server('replica'):exec(function(uri)
-        local memberhsip = require('membership')
-        rawset(_G, '__get_member_prev', memberhsip.get_member)
-        package.loaded['membership'].get_member = function(advertise_uri)
+        local swim = require('cartridge.swim')
+        rawset(_G, '__get_member_prev', swim.get_member)
+        package.loaded['cartridge.swim'].get_member = function(advertise_uri)
             local res = _G.__get_member_prev(uri)
             if uri == advertise_uri then
                 res.status = 'unhealthy'
@@ -369,7 +369,7 @@ add('test_failed_no_prime', function(g)
     t.assert_equals(g.cluster.main_server:eval(q_leadership), storage1_2_uuid)
 
     g.cluster:server('replica'):exec(function()
-        package.loaded['membership'].get_member = rawget(_G, '__get_member_prev')
+        package.loaded['cartridge.swim'].get_member = rawget(_G, '__get_member_prev')
     end)
 end)
 

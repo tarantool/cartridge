@@ -16,9 +16,6 @@ function g.test_positive()
     check_ok({})
     check_ok(issues.default_limits)
 
-    check_ok({clock_delta_threshold_warning = 0})
-    check_ok({clock_delta_threshold_warning = math.huge})
-
     check_ok({fragmentation_threshold_warning = 0})
     check_ok({fragmentation_threshold_warning = 1})
 
@@ -51,25 +48,11 @@ function g.test_negative()
 
     check_error({unknown_limit = 0}, 'unknown limits key "unknown_limit"')
 
-    -- clock_delta_threshold_warning
-    check_error(
-        {clock_delta_threshold_warning = 'yes'},
-        'limits.clock_delta_threshold_warning must be a number, got string'
-    )
-    check_error(
-        {clock_delta_threshold_warning = 12ULL},
-        'limits.clock_delta_threshold_warning must be a number, got cdata'
-    )
-    check_error(
-        {clock_delta_threshold_warning = -1e-7},
-        'limits.clock_delta_threshold_warning must be in range [0, inf]'
-    )
-    check_error(
-        {clock_delta_threshold_warning = nan},
-        'limits.clock_delta_threshold_warning must be in range [0, inf]'
-    )
-
     -- fragmentation_threshold_warning
+    check_error(
+        {fragmentation_threshold_warning = nan},
+        'limits.fragmentation_threshold_warning must be in range [0, 1]'
+    )
     check_error(
         {fragmentation_threshold_warning = 0 - 1e-7},
         'limits.fragmentation_threshold_warning must be in range [0, 1]'

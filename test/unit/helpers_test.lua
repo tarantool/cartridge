@@ -219,7 +219,7 @@ end
 
 function g.test_swim_period()
     local period = g.cluster.main_server:eval([[
-        return package.loaded['membership.options'].PROTOCOL_PERIOD_SECONDS
+        return require('cartridge.swim').info().heartbeat_rate
     ]])
 
     t.assert_equals(period, 0.314)

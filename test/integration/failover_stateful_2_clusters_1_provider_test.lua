@@ -224,7 +224,7 @@ add('test_change_cookie', function(g)
 
             cluster_cookie.set_cookie(new_cookie)
 
-            require('membership').set_encryption_key(cluster_cookie.cookie())
+            require('cartridge.swim').set_cookie(cluster_cookie.cookie())
 
             if require('cartridge.failover').is_leader() then
                 box.schema.user.passwd(new_cookie)

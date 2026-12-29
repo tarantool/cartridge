@@ -100,16 +100,13 @@ local gql_type_server = gql_types.object {
             description = 'Is rebalancer enabled for this instance',
         },
         disabled = gql_types.boolean,
+        clock_delta = {
+            kind = gql_types.float,
+            description = 'Estimated clock offset in seconds between this server and the observer.',
+        },
         priority = {
             kind = gql_types.int,
             description = 'Failover priority within the replica set',
-        },
-        clock_delta = {
-            kind = gql_types.float,
-            description = 'Difference between remote clock and the' ..
-                ' current one. Obtained from the membership module' ..
-                ' (SWIM protocol). Positive values mean remote clock' ..
-                ' are ahead of local, and vice versa. In seconds.',
         },
         replicaset = gql_type_replicaset,
         statistics = gql_stat_schema,

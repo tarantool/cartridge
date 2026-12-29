@@ -146,14 +146,14 @@ export const serverDetailsFields = gql`
         ddl_version
         rocks
       }
-      membership {
+      swim {
         status
-        incarnation
-        PROTOCOL_PERIOD_SECONDS
-        ACK_TIMEOUT_SECONDS
-        ANTI_ENTROPY_PERIOD_SECONDS
-        SUSPECT_TIMEOUT_SECONDS
-        NUM_FAILURE_DETECTION_SUBGROUPS
+        uri
+        uuid
+        generation
+        version
+        heartbeat_rate
+        ack_timeout
       }
       vshard_router {
         vshard_group
@@ -257,7 +257,7 @@ export const firstServerDetailsQuery = gql`
         description
       }
     }
-    descriptionMembership: __type(name: "ServerInfoMembership") {
+    descriptionSwim: __type(name: "ServerInfoSwim") {
       fields {
         name
         description

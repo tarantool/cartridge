@@ -25,7 +25,7 @@ local function setup_cluster(g)
         server_command = helpers.entrypoint('srv_basic'),
         cookie = helpers.random_cookie(),
         env = {
-            TARANTOOL_SWIM_PROTOCOL_PERIOD_SECONDS = 0.2,
+            TARANTOOL_SWIM_HEARTBEAT_RATE = 0.2,
         },
         replicasets = {
             {
@@ -189,15 +189,15 @@ add('test_add_new_replicaset_gets_leader', function(g)
     srv2:start()
 
     g.cluster.main_server.net_box:eval([[
-        local membership = require('membership')
+        local swim = require('cartridge.swim')
         local errors = require('errors')
-        errors.assert('ProbeError', membership.probe_uri(...))
+        errors.assert('ProbeError', swim.probe(...))
     ]], {srv1.advertise_uri})
 
     g.cluster.main_server.net_box:eval([[
-        local membership = require('membership')
+        local swim = require('cartridge.swim')
         local errors = require('errors')
-        errors.assert('ProbeError', membership.probe_uri(...))
+        errors.assert('ProbeError', swim.probe(...))
     ]], {srv2.advertise_uri})
 
     local res = g.cluster.main_server:graphql({

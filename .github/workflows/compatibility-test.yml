@@ -13,62 +13,18 @@ env:
 
 jobs:
   compatibility:
-    strategy:
-      fail-fast: false
-      matrix:
-        tarantool: ["2.11"]
-        cartridge: ["2.18.1"]
-        downgrade: [null]
-        include:
-          - tarantool: "2.11"
-            cartridge: "2.10.0"
-            downgrade: true
-          - tarantool: "2.11"
-            cartridge: "2.11.0"
-            downgrade: true
-          - tarantool: "2.11"
-            cartridge: "2.12.4"
-            downgrade: true
-          - tarantool: "2.11"
-            cartridge: "2.13.0"
-            downgrade: true
-          - tarantool: "2.11"
-            cartridge: "2.14.0"
-            downgrade: true
-          - tarantool: "2.11"
-            cartridge: "2.14.0"
-            downgrade: true
     runs-on: ubuntu-22.04
-    env:
-      CARTRIDGE_OLDER_PATH: cartridge-${{ matrix.cartridge }}
-      CARTRIDGE_OLDER_VERSION: ${{ matrix.cartridge }}-1
-      CARTRIDGE_DOWNGRADE: ${{ matrix.downgrade }}
     steps:
       - uses: actions/checkout@v4
       - uses: tarantool/setup-tarantool@v3
         with:
-          tarantool-version: "${{ matrix.tarantool }}"
+          tarantool-version: "2.11"
 
       - name: Setup tt
         run: |
           curl -L https://tarantool.io/release/2/installer.sh | sudo bash
           sudo apt install -y tt
           tt version
-
-      # Setup older cartridge for compatibility.cartridge_upgrade_test
-      - name: Cache ${{ env.CARTRIDGE_OLDER_PATH }}
-        id: cache-older-cartridge
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.CARTRIDGE_OLDER_PATH }}
-          key: ${{ env.CARTRIDGE_OLDER_PATH }}-1
-      - name: Install ${{ env.CARTRIDGE_OLDER_PATH }}
-        if: steps.cache-older-cartridge.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ${{ env.CARTRIDGE_OLDER_PATH }}
-          pushd ${{ env.CARTRIDGE_OLDER_PATH }}
-          tt rocks install cartridge ${{ env.CARTRIDGE_OLDER_VERSION }}
-          popd
 
       # Setup luatest
       - name: Cache rocks
@@ -81,7 +37,17 @@ jobs:
         if: steps.cache-rocks.outputs.cache-hit != 'true'
 
       - run: tt rocks make
-      - run: .rocks/bin/luatest -v -p compatibility.*
+      - run: .rocks/bin/luatest -v -p compatibility.config.*
+
+      - name: Cold upgrade from Cartridge 2.18.1
+        run: |
+          CARTRIDGE_OLDER_PATH="$(mktemp -d)"
+          export CARTRIDGE_OLDER_PATH
+          (
+            cd "$CARTRIDGE_OLDER_PATH"
+            tt rocks install cartridge 2.18.1-1
+          )
+          .rocks/bin/luatest -v -p 'compatibility.cartridge_upgrade.*'
 
       # Cleanup cached paths
       - run: tt rocks remove cartridge

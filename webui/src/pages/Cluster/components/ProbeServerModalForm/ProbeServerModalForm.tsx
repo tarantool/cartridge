@@ -39,7 +39,7 @@ const ProbeServerModalForm = ({
 
   return (
     <form className="meta-test___ProbeServerModal" onSubmit={handleSubmit} onReset={handleReset} noValidate>
-      <Text className={styles.text}>{"Probe a server if it wasn't discovered automatically by UDP broadcast."}</Text>
+      <Text className={styles.text}>Enter the advertised URI of a server to discover it through SWIM.</Text>
       <LabeledInput
         autoFocus
         label="Server URI to probe"

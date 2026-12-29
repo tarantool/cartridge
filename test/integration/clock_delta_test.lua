@@ -1,94 +1,80 @@
-local log = require('log')
 local fio = require('fio')
 local t = require('luatest')
 local g = t.group()
 
 local helpers = require('test.helper')
 
-g.before_all = function()
-    g.servers = {}
-    local cluster_cookie = helpers.random_cookie()
-    for i = 1, 3 do
-        g.servers[i] = helpers.Server:new({
-            workdir = fio.tempdir(),
-            alias = 's' .. tostring(i),
-            command = helpers.entrypoint('srv_basic'),
-            replicaset_uuid = helpers.uuid('a'),
-            instance_uuid = helpers.uuid('a', 'a', i),
-            http_port = 8080 + i,
-            cluster_cookie = cluster_cookie,
-            advertise_port = ({13301, 13303, 13305})[i],
-            env = {
-                ['CLOCK_DELTA'] = ({0, -7, 3})[i]
-            }
-        })
-        g.servers[i]:start()
-    end
+g.before_all(function()
+    g.cluster = helpers.Cluster:new({
+        datadir = fio.tempdir(),
+        use_vshard = false,
+        server_command = helpers.entrypoint('srv_basic'),
+        cookie = helpers.random_cookie(),
+        replicasets = {{
+            alias = 'clock',
+            roles = {},
+            servers = {{alias = 'observer'}, {alias = 'slow'}, {alias = 'fast'}},
+        }},
+    })
+    g.cluster:start()
+    g.observer = g.cluster:server('observer')
+    g.slow = g.cluster:server('slow')
+    g.fast = g.cluster:server('fast')
+end)
 
-    for _, server in pairs(g.servers) do
-        t.helpers.retrying({timeout = 5}, function()
-            server:connect_net_box()
-        end)
-        server:eval([[
-            local fiber = require('fiber')
-            local _time64 = fiber.time64
-            local delta = tonumber(os.getenv('CLOCK_DELTA'))
-            function fiber.time64()
-                return _time64() + delta * 1e6
-            end
-        ]])
-    end
+g.after_all(function()
+    g.cluster:stop()
+    fio.rmtree(g.cluster.datadir)
+end)
+
+local function set_offset(server, seconds)
+    server:exec(function(offset)
+        local fiber = require('fiber')
+        fiber.test_original_time64 = fiber.test_original_time64 or fiber.time64
+        fiber.time64 = function()
+            return fiber.test_original_time64() + offset * 1e6
+        end
+    end, {seconds})
 end
 
-g.after_all = function()
-    for _, server in pairs(g.servers) do
-        server:stop()
-        fio.rmtree(server.workdir)
+local function clock_issue(server)
+    return helpers.table_find_by_attr(helpers.list_cluster_issues(server), 'topic', 'clock')
+end
+
+local function assert_offsets(server, expected)
+    local response = server:graphql({query = '{ servers { alias clock_delta } }'})
+    for alias, offset in pairs(expected) do
+        local peer = assert(helpers.table_find_by_attr(response.data.servers, 'alias', alias))
+        t.assert_type(peer.clock_delta, 'number')
+        t.assert_almost_equals(peer.clock_delta, offset, 0.25, alias)
     end
 end
 
 function g.test_clock_delta()
-    g.servers[1]:eval([[
-        local membership = require('membership')
-        for _, uri in pairs({...}) do
-            assert(membership.probe_uri(uri))
-        end
-    ]], {
-        g.servers[2].advertise_uri,
-        g.servers[3].advertise_uri,
-    })
+    set_offset(g.slow, -4)
+    set_offset(g.fast, 4)
 
-    -- full mesh couldn't be established yet
-    local resp = g.servers[2]:graphql({
-        query = [[{ servers { uri clock_delta } }]]
-    }).data.servers
-    t.assert_ge(#resp, 2)
+    t.helpers.retrying({timeout = 15}, function()
+        assert_offsets(g.observer, {observer = 0, slow = -4, fast = 4})
+        assert_offsets(g.slow, {observer = 4, slow = 0, fast = 8})
+        local warning = assert(clock_issue(g.observer))
+        t.assert_equals(warning.level, 'warning')
+        t.assert_str_contains(warning.message, '(slow)')
+        t.assert_str_contains(warning.message, '(fast)')
+    end)
 
-    for i, observer in pairs(g.servers) do
-        ::retry::
-        log.info('Observing servers[%s]', i, observer.advertise_uri)
-        local resp = observer:graphql({
-            query = [[{ servers { uri clock_delta } }]]
-        }).data.servers
-        for _, peer in pairs(g.servers) do
-            local clock_delta = helpers.table_find_by_attr(
-                resp, 'uri', peer.advertise_uri
-            )
-            if clock_delta ~= nil then
-                clock_delta = clock_delta.clock_delta
-            end
-            if clock_delta == nil then
-                observer:eval([[
-                    local membership = require('membership')
-                    assert(membership.probe_uri(...))
-                ]], {peer.advertise_uri})
-                goto retry
-            end
-            t.assert_almost_equals(
-                clock_delta,
-                peer.env.CLOCK_DELTA - observer.env.CLOCK_DELTA, 0.1,
-                string.format("Observer %s, peer %s", observer.alias, peer.alias)
-            )
-        end
-    end
+    g.observer:exec(function()
+        assert(require('cartridge.issues').set_limits({clock_delta_threshold_warning = 9}))
+    end)
+    t.assert_equals(clock_issue(g.observer), nil)
+    g.observer:exec(function()
+        assert(require('cartridge.issues').set_limits({clock_delta_threshold_warning = 5}))
+    end)
+
+    set_offset(g.slow, 0)
+    set_offset(g.fast, 0)
+    t.helpers.retrying({timeout = 15}, function()
+        assert_offsets(g.observer, {observer = 0, slow = 0, fast = 0})
+        t.assert_equals(clock_issue(g.observer), nil)
+    end)
 end

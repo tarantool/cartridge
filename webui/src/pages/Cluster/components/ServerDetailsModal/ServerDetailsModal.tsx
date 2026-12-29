@@ -170,13 +170,18 @@ const ServerDetailsModal = () => {
           'replication',
           'storage',
           'network',
-          'membership',
+          'swim',
           'vshard_router',
           'vshard_storage',
           'issues',
         ] as const
       ).map((section) => {
         switch (section) {
+          case 'swim':
+            return {
+              label: 'SWIM',
+              content: <StatTab sectionName={section} />,
+            };
           case 'vshard_router':
             return {
               label: 'Vshard-Router',

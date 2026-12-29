@@ -33,8 +33,7 @@ local function setup_cluster(g, opts)
         server_command = helpers.entrypoint('srv_basic'),
         cookie = helpers.random_cookie(),
         env = helpers.merge_env({
-            TARANTOOL_SWIM_SUSPECT_TIMEOUT_SECONDS = 0,
-            TARANTOOL_SWIM_PROTOCOL_PERIOD_SECONDS = 0.2,
+            TARANTOOL_SWIM_HEARTBEAT_RATE = 0.2,
         }, opts.extra_env or {}),
         replicasets = {{
             uuid = uA,

@@ -38,6 +38,7 @@ g.before_all(function()
     )
 
     expelled:stop()
+    g.expelled_uri = expelled.advertise_uri
     g.A1:exec(function(uuid1, uuid2)
         package.loaded.cartridge.admin_edit_topology({servers = {{
             uuid = uuid1,
@@ -47,7 +48,6 @@ g.before_all(function()
             expelled = true,
         }}})
     end, {expelled.instance_uuid, g.cluster:server('B-1').instance_uuid})
-    g.expelled_uri = expelled.advertise_uri
     g.A1:call('package.loaded.cartridge.admin_edit_topology',
         {{servers = {{uuid = expelled.instance_uuid, expelled = true}}}})
 
@@ -79,6 +79,7 @@ end)
 g.after_all(function()
     g.cluster:stop()
     g.standalone:stop()
+    g.standalone_dead:stop()
     fio.rmtree(g.cluster.datadir)
 end)
 
@@ -88,8 +89,8 @@ local function check_members(g, expected)
     t.helpers.retrying({}, function()
         local res = g.A1:exec(function()
             local fun = require('fun')
-            local membership = require('membership')
-            local members = fun.iter(membership.members()):
+            local swim = require('cartridge.swim')
+            local members = fun.iter(swim.members()):
                 map(function(x) return x end):totable()
             table.sort(members)
             return members
@@ -143,7 +144,6 @@ function g.test_api()
     )
 
     local expected = {
-        -- second instance is space _cluster is expelled:
         [g.cluster:server('A-1').advertise_uri] = true,
         [g.cluster:server('A-2').advertise_uri] = true,
         [g.cluster:server('A-3').advertise_uri] = true,
@@ -153,8 +153,7 @@ function g.test_api()
         [g.standalone.advertise_uri] = true,
         [g.standalone_dead.advertise_uri] = true,
     }
-    table.sort(expected)
-
+    expected[g.expelled_uri] = nil
     check_members(g, expected)
 
     g.A1.env['TARANTOOL_EXCLUDE_EXPELLED_MEMBERS'] = 'true'
@@ -162,7 +161,6 @@ function g.test_api()
     g.standalone_dead:stop()
 
     -- now every instance except expelled and stopped should remain in membership
-    expected[g.expelled_uri] = nil
     expected[g.standalone_dead.advertise_uri] = nil
     check_members(g, expected)
 end

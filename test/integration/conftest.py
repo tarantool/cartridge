@@ -9,8 +9,6 @@ import tarantool
 import time
 import requests
 
-from socket import socket, AF_INET, SOCK_DGRAM
-from socket import timeout as SocketTimeout
 from subprocess import Popen, PIPE, STDOUT
 
 logging.basicConfig(format='%(name)s > %(message)s', level=logging.INFO)
@@ -108,6 +106,7 @@ class Server(object):
             self.env['TARANTOOL_HTTP_PORT'] = str(self.http_port)
             self.env['TARANTOOL_ADVERTISE_URI'] = str(self.advertise_uri)
             self.env['TARANTOOL_CLUSTER_COOKIE'] = COOKIE
+            self.env['TARANTOOL_SWIM_HEARTBEAT_RATE'] = '0.2'
 
         if script != None:
             self.script = script
@@ -126,23 +125,9 @@ class Server(object):
         self.process = Popen(command, env=self.env)
         logging.warning('PID %d', self.process.pid)
 
-    def ping_udp(self):
-        s = socket(AF_INET, SOCK_DGRAM)
-        s.settimeout(0.1)
-        try:
-            addr = ('127.0.0.1', self.binary_port)
-            s.connect_ex(addr)
-            s.send(b'PING')
-            try:
-                s.recv(1024)
-            except SocketTimeout as e:
-                # Since the server does not reply to non-members
-                # we expect recvfrom() to raise timeout error
-                pass
-
-            logging.warning('Ping UDP localhost:{} succeeded'.format(self.binary_port))
-        finally:
-            s.close()
+    def wait_until_ready(self):
+        resp = self.graphql('{ cluster { self { uri } } }')
+        assert resp['data']['cluster']['self']['uri'] == self.advertise_uri
 
     def connect(self):
         assert self.process.poll() is None
@@ -242,13 +227,12 @@ def cluster(request, confdir, module_tmpdir, helpers):
             env=env
         )
         request.addfinalizer(srv.kill)
-        helpers.wait_for(srv.ping_udp)
+        helpers.wait_for(srv.wait_until_ready)
         if len(cluster) == 0:
             bootserv = srv
-            helpers.wait_for(srv.graphql, ["{}"])
         else:
             helpers.wait_for(bootserv.conn.eval,
-                ["assert(require('membership').probe_uri(...))", srv.advertise_uri]
+                ["assert(require('cartridge.swim').probe(...))", srv.advertise_uri]
             )
 
         logging.warning('Join {} ({}) {} '.format(srv.advertise_uri, srv.alias, srv.roles))
@@ -293,9 +277,6 @@ def cluster(request, confdir, module_tmpdir, helpers):
             # wait for bootserv to see that the new member is alive
             helpers.wait_for(bootserv.cluster_is_healthy)
 
-        # speedup tests by amplifying membership message exchange
-        srv.conn.eval('require("membership.options").PROTOCOL_PERIOD_SECONDS = 0.2')
-
         cluster[srv.alias] = srv
 
     routers = [srv for alias, srv in cluster.items() if 'vshard-router' in srv.roles]
@@ -328,7 +309,7 @@ def cluster(request, confdir, module_tmpdir, helpers):
             env = env,
         )
         request.addfinalizer(srv.kill)
-        helpers.wait_for(srv.ping_udp)
+        helpers.wait_for(srv.wait_until_ready)
         cluster[srv.alias] = srv
 
     return cluster

@@ -664,8 +664,7 @@ which performs a two-phase commit:
 
 #.  The cluster checks if the new configuration can be applied on all instances
     except disabled and expelled. All instances subject to update must be healthy
-    and ``alive`` according to the
-    `membership module <https://www.tarantool.io/en/doc/latest/reference/reference_rock/membership/>`_.
+    and ``alive`` according to Tarantool’s built-in ``swim`` module.
 
 #.  (**Preparation phase**) The cluster propagates the patched configuration.
     Every instance validates it with the ``validate_config()`` function of

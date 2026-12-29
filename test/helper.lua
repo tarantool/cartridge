@@ -127,6 +127,23 @@ function helpers.wish_state(srv, desired_state, timeout)
     ]], {desired_state, timeout})
 end
 
+function helpers.report_unreachable_peer(peer_uri)
+    local swim = require('cartridge.swim')
+    local get_member = swim.get_member
+    swim.get_member = function(advertise_uri)
+        local member = get_member(advertise_uri)
+        if member ~= nil and advertise_uri == peer_uri then
+            member.status = 'dead'
+        end
+        return member
+    end
+    swim.notification():broadcast()
+    return function()
+        swim.get_member = get_member
+        swim.notification():broadcast()
+    end
+end
+
 function helpers.protect_from_rw(srv)
     srv.net_box:eval([[
         local log = require('log')

@@ -23,7 +23,7 @@ export const mapServerDetailsToDescriptions = ({
   descriptionNetwork,
   descriptionReplication,
   descriptionStorage,
-  descriptionMembership,
+  descriptionSwim,
   descriptionVshardRouter,
   descriptionVshardStorage,
 }: InstanceDataQuery) => {
@@ -33,7 +33,7 @@ export const mapServerDetailsToDescriptions = ({
     network: descriptionsByName(descriptionNetwork),
     replication: descriptionsByName(descriptionReplication),
     storage: descriptionsByName(descriptionStorage),
-    membership: descriptionsByName(descriptionMembership),
+    swim: descriptionsByName(descriptionSwim),
     vshard_router: descriptionsByName(descriptionVshardRouter),
     vshard_storage: descriptionsByName(descriptionVshardStorage),
   };

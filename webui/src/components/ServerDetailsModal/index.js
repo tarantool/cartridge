@@ -128,7 +128,7 @@ class ServerDetailsModal extends React.Component<ServerDetailsModalProps, Server
     selectedTab: null,
   };
 
-  static tabsOrder = ['general', 'cartridge', 'replication', 'storage', 'network', 'membership'];
+  static tabsOrder = ['general', 'cartridge', 'replication', 'storage', 'network', 'swim'];
 
   componentDidMount() {
     this.props.pageDidMount({
@@ -284,7 +284,7 @@ class ServerDetailsModal extends React.Component<ServerDetailsModalProps, Server
         <Tabbed
           tabs={[
             ...filter(identity, ServerDetailsModal.tabsOrder).map((section) => ({
-              label: section[0].toUpperCase() + section.substring(1),
+              label: section === 'swim' ? 'SWIM' : section[0].toUpperCase() + section.substring(1),
               content: <ServerDetailsModalStatTab sectionName={section} />,
             })),
             {

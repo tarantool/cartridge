@@ -11,7 +11,7 @@ local yaml = require('yaml').new()
 local fiber = require('fiber')
 local errors = require('errors')
 local checks = require('checks')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 local uri_tools = require('uri')
 local socket = require('socket')
 local json = require('json')
@@ -163,8 +163,7 @@ local function set_state(new_state, err)
         )
     end
 
-    membership.set_payload('state_prev', vars.state)
-    membership.set_payload('state', new_state)
+    swim.set_payload({state_prev = vars.state, state = new_state})
     vars.state = new_state
     vars.error = err
     vars.state_timestamp = fiber.clock()
@@ -296,9 +295,7 @@ local function apply_config(clusterwide_config)
         end
     end
 
-    if vars.exclude_expelled_members then
-        membership.set_allowed_members(allowed_uris)
-    end
+    swim.set_peers(allowed_uris, vars.exclude_expelled_members)
 
     local box_cfg_opts = {
         replication_connect_quorum = 0,
@@ -393,7 +390,7 @@ local function log_bootinfo()
         end
     end
 
-    log.info('server alias %s', membership.myself().payload.alias)
+    log.info('server alias %s', swim.self().payload.alias)
     log.info('advertise uri %s', vars.advertise_uri)
     log.info('working directory %s', vars.workdir)
 end
@@ -408,11 +405,13 @@ local function boot_instance(clusterwide_config)
     )
 
     local topology_cfg = clusterwide_config:get_readonly('topology') or {}
+    local peer_uris = {}
     for _, server in pairs(topology_cfg.servers or {}) do
         if server ~= 'expelled' then
-            membership.add_member(server.uri)
+            table.insert(peer_uris, server.uri)
         end
     end
+    swim.set_peers(peer_uris, vars.exclude_expelled_members)
 
     local box_opts = table.deepcopy(vars.box_opts)
 
@@ -521,13 +520,13 @@ local function boot_instance(clusterwide_config)
         )
 
         -- if other instances report that they have a leader
-        -- then use leader_uuid from membership
+        -- then use leader_uuid from the SWIM payload
         local leader_uuid
         for _, instance_uuid in ipairs(leaders_order) do
             local server = topology_cfg.servers[instance_uuid]
 
-            local member = membership.get_member(server.uri)
-            if member.status == 'alive'
+            local member = swim.get_member(server.uri)
+            if member ~= nil and member.status == 'alive'
             and member.payload.leader_uuid ~= nil
             then
                 leader_uuid = member.payload.leader_uuid
@@ -579,9 +578,6 @@ local function boot_instance(clusterwide_config)
     -- But imitate it is logged from the same fiber
     fiber.new(log_bootinfo):name(fiber.name())
 
-    -- There is no need in unnecessary suspicions
-    require('membership.options').SUSPICIOUSNESS = false
-
     log.warn('Calling box.cfg()...')
     -- This operation may be long
     -- It recovers snapshot
@@ -592,8 +588,6 @@ local function boot_instance(clusterwide_config)
     local _, err = BoxError:pcall(box.cfg, box_opts)
 
     if err ~= nil then
-        require('membership.options').SUSPICIOUSNESS = true
-
         -- Keep remote control available so others can observe BootError
         remote_control.accept({
             username = cluster_cookie.username(),
@@ -606,7 +600,6 @@ local function boot_instance(clusterwide_config)
     local snap2 = hotreload.snap_fibers()
     hotreload.whitelist_fibers(hotreload.diff(snap1, snap2))
     invalid_format.end_check()
-    require('membership.options').SUSPICIOUSNESS = true
 
     local username = cluster_cookie.username()
     local password = cluster_cookie.cookie()
@@ -716,7 +709,7 @@ local function boot_instance(clusterwide_config)
     local box_info = box.info
     vars.instance_uuid = box_info.uuid
     vars.replicaset_uuid = box_info.cluster.uuid
-    membership.set_payload('uuid', box_info.uuid)
+    swim.set_payload({uuid = box_info.uuid})
 
     if topology_cfg.servers == nil
     or topology_cfg.servers[vars.instance_uuid] == nil

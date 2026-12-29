@@ -144,7 +144,7 @@ describe('Failover', () => {
 
     //Failover timeout tooltip
     cy.get('label:contains(Failover timeout)').next().trigger('mouseover');
-    cy.get('div').contains('Timeout in seconds to mark suspect members as dead and trigger failover');
+    cy.get('div').contains('Time in seconds to wait after SWIM suspects a peer before failover');
 
     cy.get('.meta-test__SubmitButton').click();
     cy.get('.meta-test__FailoverModal').should('not.exist');

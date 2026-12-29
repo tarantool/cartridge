@@ -610,8 +610,6 @@ local function _clusterwide(patch)
         )
     end
 
-    topology.probe_missing_members(topology_new.servers)
-
     local ok, err = topology.validate(topology_new, topology_old)
     if not ok then
         log.error('%s', err)

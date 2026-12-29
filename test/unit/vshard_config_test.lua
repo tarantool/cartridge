@@ -59,14 +59,14 @@ local M = {}
 local function test_remotely(fn_name, fn)
     M[fn_name] = function()
 
-package.loaded['membership'] = {
+package.loaded['cartridge.swim'] = {
     get_member = function(uri)
         return members[uri]
     end,
-    myself = function()
+    self = function()
         return members['localhost:3301']
     end,
-    subscribe = function()
+    notification = function()
         return require('fiber').cond()
     end,
 }

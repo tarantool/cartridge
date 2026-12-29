@@ -14,7 +14,7 @@ g.before_all = function()
         advertise_port = 13301,
         env = {
             TARANTOOL_CUSTOM_PROC_TITLE = 'test-title',
-            TARANTOOL_SWIM_SUSPECT_TIMEOUT_SECONDS = 100,
+            TARANTOOL_SWIM_ACK_TIMEOUT = 0.1,
         },
     })
 
@@ -36,6 +36,7 @@ function g.test_uninitialized()
             {
                 servers {
                     uri
+                    clock_delta
                     replicaset { roles }
                 }
                 replicasets {
@@ -64,14 +65,10 @@ function g.test_uninitialized()
     t.assert_equals(#servers, 1)
     t.assert_equals(servers[1], {
         uri = 'localhost:13301',
+        clock_delta = 0,
         replicaset = box.NULL
     })
-    t.assert_almost_equals(
-        g.server:graphql({
-            query = [[{ servers { uri clock_delta } }]]
-        }).data.servers[1].clock_delta,
-        0, 0.1
-    )
+
 
     local replicasets = resp['data']['replicasets']
     t.assert_equals(#replicasets, 0)
@@ -193,16 +190,28 @@ function g.test_uninitialized()
         "Instance's title wasn't set")
 end
 
-function g.test_membership_options()
-    t.assert_equals(
-        g.server:eval([[return require('membership.options').PROTOCOL_PERIOD_SECONDS]]),
-        0.2
-    )
+function g.test_swim_options()
+    local info = g.server:exec(function()
+        return require('cartridge.swim').info()
+    end)
+    t.assert_covers(info, {
+        uri = '127.0.0.1:13301',
+        status = 'alive',
+        heartbeat_rate = 0.2,
+        ack_timeout = 0.1,
+    })
+end
 
-    t.assert_equals(
-        g.server:eval([[return require('membership.options').SUSPECT_TIMEOUT_SECONDS]]),
-        100
-    )
+function g.test_configured_swim_peer_needs_a_response()
+    local ok, err = g.server:exec(function()
+        local swim = require('cartridge.swim')
+        local peer_uri = 'localhost:9'
+        swim.set_peers({peer_uri}, false)
+        assert(swim.get_member(peer_uri) == nil)
+        return swim.probe(peer_uri)
+    end)
+    t.assert_equals(ok, nil)
+    t.assert_equals(err, 'no response')
 end
 
 function g.test_rpc()

@@ -26,10 +26,10 @@ g.before_all(function()
             }},
         }},
         env = {
-            TARANTOOL_CLOCK_DELTA_THRESHOLD_WARNING = math.huge,
             TARANTOOL_FRAGMENTATION_THRESHOLD_WARNING = 1,
             TARANTOOL_FRAGMENTATION_THRESHOLD_CRITICAL = 1,
             TARANTOOL_FRAGMENTATION_THRESHOLD_FULL = 1,
+            TARANTOOL_CLOCK_DELTA_THRESHOLD_WARNING = 7,
         },
     })
     g.cluster:start()
@@ -91,10 +91,10 @@ function g.test_issues_limits()
     t.assert_equals(
         server:eval("return require('cartridge.vars').new('cartridge.issues').limits"),
         {
-            clock_delta_threshold_warning = math.huge,
             fragmentation_threshold_warning = 1,
             fragmentation_threshold_critical = 1,
             fragmentation_threshold_full = 1,
+            clock_delta_threshold_warning = 7,
         }
     )
 
@@ -105,10 +105,10 @@ function g.test_issues_limits()
     t.assert_equals(
         server:eval("return require('cartridge.vars').new('cartridge.issues').limits"),
         {
-            clock_delta_threshold_warning = 5,
             fragmentation_threshold_warning = 0.6,
             fragmentation_threshold_critical = 0.85,
             fragmentation_threshold_full = 1.0,
+            clock_delta_threshold_warning = 5,
         }
     )
 
@@ -470,17 +470,19 @@ function g.test_aliens()
     t.assert_equals(err.err, "Current instance isn't bootstrapped yet")
 
     helpers.run_remotely(g.alien, function()
-        local membership = require('membership')
-        membership.set_payload('uuid', '( OO )')
-        membership.probe_uri('localhost:13301')
+        local swim = require('cartridge.swim')
+        swim.set_payload({uuid = '( OO )'})
+        assert(swim.probe('localhost:13301'))
     end)
 
-    t.assert_equals(helpers.list_cluster_issues(g.master), {{
-        level = 'warning',
-        topic = 'aliens',
-        message = 'Instance localhost:13309 (alien)' ..
-            ' with alien uuid is in the membership',
-    }})
+    t.helpers.retrying({}, function()
+        t.assert_equals(helpers.list_cluster_issues(g.master), {{
+            level = 'warning',
+            topic = 'aliens',
+            message = 'Instance localhost:13309 (alien)' ..
+                ' with alien uuid is in the membership',
+        }})
+    end)
 end
 
 g.after_test('test_aliens', function()

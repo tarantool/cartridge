@@ -29,7 +29,7 @@ export interface FailoverFormProps {
 const { $failoverModal, failoverModalCloseEvent } = cluster.failover;
 
 const INFOS = {
-  failoverTimeout: 'Timeout in seconds to mark suspect members as dead and trigger failover',
+  failoverTimeout: 'Time in seconds to wait after SWIM suspects a peer before failover',
   fencingEnabled: 'A leader will go read-only when both the state provider and one of replicas are unreachable',
   fencingTimeout: 'Time in seconds to actuate the fencing after the health check fails',
   fencingPause: 'The period in seconds of performing the health check',

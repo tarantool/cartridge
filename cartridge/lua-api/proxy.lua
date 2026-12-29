@@ -4,7 +4,7 @@ local log = require('log')
 local yaml = require('yaml')
 local checks = require('checks')
 local errors = require('errors')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 
 local pool = require('cartridge.pool')
 local vars = require('cartridge.vars').new(mod_name)
@@ -12,7 +12,7 @@ vars:new('destination')
 
 local function get_destination()
     if vars.destination ~= nil then
-        local member = membership.get_member(vars.destination)
+        local member = swim.get_member(vars.destination)
         if member ~= nil and member.status == 'alive' then
             return vars.destination
         else
@@ -20,7 +20,7 @@ local function get_destination()
         end
     end
 
-    for _, member in membership.pairs() do
+    for _, member in pairs(swim.members()) do
         if member.status ~= 'alive'
         or member.payload.uuid == nil
         then

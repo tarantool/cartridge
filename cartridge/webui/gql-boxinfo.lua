@@ -58,6 +58,67 @@ local gql_vshard_router = gql_types.object({
     }
 })
 
+local swim_fields = {
+    uuid = {
+        kind = gql_types.string.nonNull,
+        description = 'SWIM member identifier',
+    },
+    uri = {
+        kind = gql_types.string.nonNull,
+        description = 'IPv4 endpoint used by SWIM',
+    },
+    status = {
+        kind = gql_types.string.nonNull,
+        description = 'SWIM status of the instance',
+    },
+    generation = {
+        kind = gql_types.long.nonNull,
+        description = 'Incarnation generation assigned at startup',
+    },
+    version = {
+        kind = gql_types.long.nonNull,
+        description = 'Version within the current incarnation generation',
+    },
+    heartbeat_rate = {
+        kind = gql_types.float.nonNull,
+        description = 'Interval between SWIM protocol steps in seconds',
+    },
+    ack_timeout = {
+        kind = gql_types.float.nonNull,
+        description = 'Time to wait for a SWIM acknowledgement in seconds',
+    },
+}
+
+local membership_fields = table.copy(swim_fields)
+membership_fields.status = {
+    kind = gql_types.string,
+    description = swim_fields.status.description,
+}
+membership_fields.PROTOCOL_PERIOD_SECONDS = {
+    kind = gql_types.float,
+    description = swim_fields.heartbeat_rate.description,
+}
+membership_fields.ACK_TIMEOUT_SECONDS = {
+    kind = gql_types.float,
+    description = swim_fields.ack_timeout.description,
+}
+membership_fields.incarnation = {
+    kind = gql_types.int,
+    description = 'Legacy incarnation counter. Null for SWIM.',
+}
+membership_fields.ANTI_ENTROPY_PERIOD_SECONDS = {
+    kind = gql_types.float,
+    description = 'Legacy anti-entropy period. Null for SWIM.',
+}
+membership_fields.SUSPECT_TIMEOUT_SECONDS = {
+    kind = gql_types.float,
+    description = 'Legacy suspicion timeout. Null for SWIM.',
+}
+membership_fields.NUM_FAILURE_DETECTION_SUBGROUPS = {
+    kind = gql_types.int,
+    description = 'Legacy indirect probe group count. Null for SWIM.',
+}
+
 local boxinfo_schema = {
     kind = gql_types.object({
         name = 'ServerInfo',
@@ -371,39 +432,14 @@ local boxinfo_schema = {
                     },
                 }
             }).nonNull,
+            swim = gql_types.object({
+                name = 'ServerInfoSwim',
+                fields = swim_fields,
+            }).nonNull,
             membership = gql_types.object({
                 name = 'ServerInfoMembership',
-                fields = {
-                    status = {
-                        kind = gql_types.string,
-                        description = 'Status of the instance',
-                    },
-                    incarnation = {
-                        kind = gql_types.int,
-                        description = 'Value incremented every time the instance ' ..
-                            'became a suspect, dead, or updates its payload',
-                    },
-                    PROTOCOL_PERIOD_SECONDS = {
-                        kind = gql_types.float,
-                        description = 'Direct ping period',
-                    },
-                    ACK_TIMEOUT_SECONDS = {
-                        kind = gql_types.float,
-                        description = 'ACK message wait time',
-                    },
-                    ANTI_ENTROPY_PERIOD_SECONDS = {
-                        kind = gql_types.float,
-                        description = 'Anti-entropy synchronization period',
-                    },
-                    SUSPECT_TIMEOUT_SECONDS = {
-                        kind = gql_types.float,
-                        description = 'Timeout to mark a suspect dead',
-                    },
-                    NUM_FAILURE_DETECTION_SUBGROUPS = {
-                        kind = gql_types.int,
-                        description = 'Number of members to ping a suspect indirectly',
-                    },
-                }
+                description = 'SWIM diagnostics under the legacy field name.',
+                fields = membership_fields,
             }).nonNull,
             vshard_router = {
                 kind = gql_types.list(gql_vshard_router),

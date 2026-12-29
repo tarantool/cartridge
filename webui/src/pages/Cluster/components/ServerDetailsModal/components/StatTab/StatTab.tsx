@@ -28,7 +28,7 @@ const FIELDS_DISPLAY_TYPES: Record<string, DisplayAs> = {
 const { $serverDetails, selectors } = cluster.serverDetails;
 
 export interface StatTabProps {
-  sectionName: 'general' | 'cartridge' | 'replication' | 'storage' | 'network' | 'membership' | 'vshard_storage';
+  sectionName: 'general' | 'cartridge' | 'replication' | 'storage' | 'network' | 'swim' | 'vshard_storage';
 }
 
 const StatTab = ({ sectionName }: StatTabProps) => {

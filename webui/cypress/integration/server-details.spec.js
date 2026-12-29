@@ -66,7 +66,7 @@ describe('Server details', () => {
     if (index === 1) {
       cy.testElementScreenshots('ServerDetailsModalGeneral' + index.toString(), 'div.meta-test__ServerDetailsModal');
     }
-    cy.get('.meta-test__ServerDetailsModal button').contains('Membership').click();
+    cy.contains('.meta-test__ServerDetailsModal button', /^SWIM$/).click();
     if (index === 1) {
       cy.testElementScreenshots('ServerDetailsModalMembership' + index.toString(), 'div.meta-test__ServerDetailsModal');
     }

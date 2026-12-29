@@ -17,13 +17,11 @@ local log = require('log')
 local errno = require('errno')
 local checks = require('checks')
 local errors = require('errors')
-local membership = require('membership')
-local membership_network = require('membership.network')
+local swim = require('cartridge.swim')
+local network = require('cartridge.network')
 local http = require('http.server')
-local fiber = require('fiber')
 local socket = require('socket')
 local json = require('json')
-local digest = require('digest')
 local tarantool_version = require('tarantool').version
 
 local rpc = require('cartridge.rpc')
@@ -133,7 +131,8 @@ end
 --
 -- @tparam ?string opts.advertise_uri
 --  either `"<HOST>:<PORT>"` or `"<HOST>:"` or `"<PORT>"`.
---  Used by other instances to connect to the current one.
+--  Used by other instances to connect to the current one. The host must
+--  resolve to an IPv4 address that SWIM can bind on this instance.
 --
 --  When `<HOST>` isn't specified, it's detected as the only non-local IP address.
 --  If there is more than one IP address available - defaults to "localhost".
@@ -153,18 +152,16 @@ end
 --  args `--cluster-cookie`)
 --
 -- @tparam ?boolean opts.swim_broadcast
---  Announce own `advertise_uri` over UDP broadcast.
---
---  Cartridge health-checks are governed by SWIM protocol. To simplify
---  instances discovery on start it can UDP broadcast all networks
---  known from `getifaddrs()` C call. The broadcast is sent to several
---  ports: default 3301, the `<PORT>` from the `advertise_uri` option,
---  and its neighbours `<PORT>+1` and `<PORT>-1`.
---
---  (**Added** in v2.3.0-23,
---  default: true, overridden by
---  env `TARANTOOL_SWIM_BROADCAST`,
---  args `--swim-broadcast`)
+--  Announce this instance and discover peers on the local network at startup.
+--  Uses port 3301, the advertised port and its neighbouring ports.
+--  (default: true, env `TARANTOOL_SWIM_BROADCAST`, arg `--swim-broadcast`)
+-- @tparam ?number opts.swim_heartbeat_rate
+--  Interval between SWIM protocol steps in seconds (default: 1).
+-- @tparam ?number opts.swim_ack_timeout
+--  Time to wait for a SWIM acknowledgement in seconds. Must be less than
+--  `swim_heartbeat_rate` (default: the smaller of 0.2 and half the heartbeat interval).
+-- @tparam ?number opts.swim_probe_timeout
+--  Time to wait for discovery of a peer in seconds (default: 2).
 --
 -- @tparam ?number opts.bucket_count
 --  bucket count for vshard cluster. See vshard doc for more details.
@@ -232,6 +229,7 @@ end
 --  args `--webui-enforce-root-redirect`)
 --
 -- @tparam ?string opts.alias
+--  The alias can contain up to 256 bytes in the SWIM payload.
 -- human-readable instance name that will be available in administrative UI
 --  (default: argparse instance name, overridden by
 --  env `TARANTOOL_ALIAS`,
@@ -298,15 +296,8 @@ end
 --   env `TARANTOOL_DISABLE_RAFT_ON_SMALL_CLUSTERS`,
 --   args `--disable-raft-on-small-clusters`)
 --
--- @tparam ?boolean opts.set_cookie_hash_membership
---   Set cookie hash instead of full cluster cookie
---   as membership encryption key.
---   default: `false`, overridden by
---   env `TARANTOOL_SET_COOKIE_HASH_MEMBERSHIP`,
---   args `--set-cookie-hash-membership`)
---
 -- @tparam ?boolean opts.exclude_expelled_members
---   Do not add expelled members to the membership.
+--   Remove SWIM peers outside the topology when applying the cluster configuration.
 --   default: `false`, overridden by
 --   env `TARANTOOL_EXCLUDE_EXPELLED_MEMBERS`,
 --   args `--exclude-expelled-members`)
@@ -345,13 +336,15 @@ local function cfg(opts, box_opts)
         webui_blacklist = '?table',
         upgrade_schema = '?boolean',
         swim_broadcast = '?boolean',
+        swim_heartbeat_rate = '?number',
+        swim_ack_timeout = '?number',
+        swim_probe_timeout = '?number',
         roles_reload_allowed = '?boolean',
         upload_prefix = '?string',
         enable_failover_suppressing = '?boolean',
         enable_sychro_mode = '?boolean',
         enable_synchro_mode = '?boolean',
         disable_raft_on_small_clusters = '?boolean',
-        set_cookie_hash_membership = '?boolean',
         exclude_expelled_members = '?boolean',
 
         transport = '?string',
@@ -612,14 +605,8 @@ local function cfg(opts, box_opts)
     end
 
     if advertise.host == nil then
-        local ip4_map = {}
-        for _, ifaddr in pairs(membership_network.getifaddrs() or {}) do
-            if ifaddr.name ~= 'lo' and ifaddr.inet4 ~= nil then
-                ip4_map[ifaddr.name or #ip4_map+1] = ifaddr.inet4
-            end
-        end
-
-        local ip_count = utils.table_count(ip4_map or {})
+        local ip4_map = network.ipv4_interfaces()
+        local ip_count = utils.table_count(ip4_map)
 
         if ip_count > 1 then
             log.info('This server has more than one non-local IP address:')
@@ -651,92 +638,46 @@ local function cfg(opts, box_opts)
         advertise.service = tonumber(advertise.service)
     end
 
-    if advertise.service == nil then
+    if advertise.service == nil or advertise.service < 0 or advertise.service > 65535
+    or advertise.service % 1 ~= 0 then
         return nil, CartridgeCfgError:new('Invalid port in advertise_uri %q', opts.advertise_uri)
     end
-
     if advertise.ipv6 then
-        advertise.host = '[' .. advertise.ipv6 .. ']'
+        return nil, CartridgeCfgError:new('SWIM requires an IPv4 advertise_uri')
     end
-
-    local membership_new_opts, err = argparse.get_opts({
-        swim_protocol_period_seconds = 'number',
-        swim_anti_entropy_period_seconds = 'number',
-        swim_max_packet_size = 'number',
-        swim_ack_timeout_seconds = 'number',
-        swim_suspect_timeout_seconds = 'number',
-        swim_num_failure_detection_subgroups = 'number',
-    })
-    if err ~= nil then
-        return nil, err
-    end
-
-    for opt_name, opt_value in pairs(membership_new_opts) do
-        local opt_name = opt_name:match('swim_(.+)'):upper()
-        require("membership.options")[opt_name] = opt_value
-    end
-
-    local ok, err = CartridgeCfgError:pcall(membership.init,
-        advertise.host, advertise.service
-    )
-    if not ok then
-        return nil, err
-    end
-    local advertise_uri = membership.myself().uri
-    log.info('Using advertise_uri %q', advertise_uri)
 
     if opts.alias == nil then
         opts.alias = args.instance_name
     end
-    local encryption_key = cluster_cookie.cookie()
-
-    if opts.set_cookie_hash_membership == true then
-        encryption_key = digest.md5_hex(encryption_key)
-    else
-        log.warn(
-            'Consider changing membership encryption key to cookie hash manually. ' ..
-            'set_cookie_hash_membership will be true by default in next releases.'
-        )
-    end
-
-    membership.set_encryption_key(encryption_key)
-    membership.set_payload('alias', opts.alias)
-
-    local probe_uri_opts, err = argparse.get_opts({probe_uri_timeout = 'number'})
-    if err ~= nil then
-        return nil, err
-    end
-
-    local delay = require('membership.options').ACK_TIMEOUT_SECONDS
-    local deadline = fiber.clock() + (probe_uri_opts.probe_uri_timeout or 0)
-
-    while true do
-        local next_wakeup = fiber.clock() + delay
-        local ok, estr = membership.probe_uri(membership.myself().uri)
-        local now = fiber.clock()
-        if ok then
-            log.info('Probe uri was successful')
-            break
-        elseif now >= deadline then
-            return nil, CartridgeCfgError:new('Can not ping myself: %s', estr)
-        else
-            log.info('Can not ping myself: %s', estr)
-            fiber.sleep(next_wakeup - now)
-        end
-    end
-
     if opts.swim_broadcast == nil then
         opts.swim_broadcast = true
     end
+
+    local advertise_uri, err = swim.init({
+        uri = ('%s:%d'):format(advertise.host, advertise.service),
+        alias = opts.alias,
+        cookie = cluster_cookie.cookie(),
+        broadcast = opts.swim_broadcast,
+        heartbeat_rate = opts.swim_heartbeat_rate,
+        ack_timeout = opts.swim_ack_timeout,
+        probe_timeout = opts.swim_probe_timeout,
+    })
+    if advertise_uri == nil then
+        return nil, CartridgeCfgError:new('Failed to initialize SWIM: %s', err)
+    end
+    advertise.service = tonumber(uri.parse(advertise_uri).service)
+    log.info('Using advertise_uri %q', advertise_uri)
+
     if opts.swim_broadcast then
-        -- broadcast several popular ports
-        for p, _ in pairs({
+        for port in pairs({
             [3301] = true,
             [advertise.service] = true,
-            [advertise.service-1] = true,
-            [advertise.service+1] = true,
+            [advertise.service - 1] = true,
+            [advertise.service + 1] = true,
         }) do
-            membership.broadcast(p)
+            if port > 0 and port <= 65535 then
+                swim.broadcast(port)
+            end
         end
     end
 
@@ -1038,7 +979,7 @@ local function cfg(opts, box_opts)
         end
     end
 
-    -- Stop roles and leave membership in a strict sequential order on shutdown
+    -- Stop roles before notifying SWIM peers of shutdown
     if box.ctl.on_shutdown ~= nil then
         box.ctl.on_shutdown(function()
             local ok, err = pcall(roles.stop)
@@ -1046,9 +987,9 @@ local function cfg(opts, box_opts)
                 log.error("Failed to stop roles during shutdown: %s", err)
             end
 
-            local ok, err = pcall(membership.leave)
+            local ok, err = pcall(swim.quit)
             if not ok then
-                log.error("Failed to leave membership during shutdown: %s", err)
+                log.error("Failed to quit SWIM during shutdown: %s", err)
             end
         end)
     end

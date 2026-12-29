@@ -312,16 +312,21 @@ g.test_api_failover = function()
     t.assert_equals(_call('admin_get_failover'), true)
     t.assert_covers(_call('failover_get_params'), {mode = 'eventual'})
 
+    local function get_ack_timeout()
+        return cluster.main_server:exec(function()
+            return require('cartridge.swim').info().ack_timeout
+        end)
+    end
+    local ack_timeout = get_ack_timeout()
+    set_failover_params({failover_timeout = 5})
+    t.assert_equals(get_ack_timeout(), ack_timeout)
+
     t.assert_covers(set_failover_params(
         {failover_timeout = 0}),
         {failover_timeout = 0}
     )
     t.assert_covers(get_failover_params(), {failover_timeout = 0})
-    t.assert_equals(
-        cluster.main_server:eval([[
-            return require('membership.options').SUSPECT_TIMEOUT_SECONDS
-        ]]), 0
-    )
+    t.assert_equals(get_ack_timeout(), ack_timeout)
 
     t.assert_covers(set_failover_params(
         {fencing_enabled = false}),

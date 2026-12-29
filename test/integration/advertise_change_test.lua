@@ -55,9 +55,9 @@ g.before_all(function()
 
     helpers.retrying({}, function()
         g.cluster.main_server:eval([[
-            local m = require('membership')
-            assert(m.get_member('localhost:13301').status == 'dead')
-            assert(m.get_member('localhost:13302').status == 'dead')
+            local m = require('cartridge.swim')
+            assert(m.get_member('localhost:13301') == nil)
+            assert(m.get_member('localhost:13302') == nil)
             assert(m.get_member('localhost:13311').payload.uuid)
             assert(m.get_member('localhost:13312').payload.uuid)
         ]])

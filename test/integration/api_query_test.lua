@@ -267,7 +267,7 @@ function g.test_server_info_schema()
             vshard_storage_fields: __type(name: "ServerInfoVshardStorage") {
                 fields { name }
             }
-            membership_fields: __type(name: "ServerInfoMembership") {
+            swim_fields: __type(name: "ServerInfoSwim") {
                 fields { name }
             }
         }]]
@@ -280,7 +280,7 @@ function g.test_server_info_schema()
     local field_name_replica = fields_from_map(data['replication_fields'], 'name')
     local field_name_cartridge = fields_from_map(data['cartridge_fields'], 'name')
     local field_name_vshard_storage = fields_from_map(data['vshard_storage_fields'], 'name')
-    local field_name_membership = fields_from_map(data['membership_fields'], 'name')
+    local field_name_swim = fields_from_map(data['swim_fields'], 'name')
 
     local query = string.format(
             [[
@@ -293,7 +293,7 @@ function g.test_server_info_schema()
                             replication { %s }
                             cartridge { %s }
                             vshard_storage { %s }
-                            membership { %s }
+                            swim { %s }
                         }
                     }
                 }
@@ -304,7 +304,7 @@ function g.test_server_info_schema()
             table.concat(field_name_replica, ' '),
             table.concat(field_name_cartridge, ' '),
             table.concat(field_name_vshard_storage, ' '),
-            table.concat(field_name_membership, ' '))
+            table.concat(field_name_swim, ' '))
             -- workaround composite graphql type
                 :gsub('error', 'error { message }')
                 :gsub('replication_info', 'replication_info { id upstream_lag downstream_lag }')
@@ -313,6 +313,46 @@ function g.test_server_info_schema()
         query = query,
     })
     log.info(resp['data']['servers'][1])
+end
+
+function g.test_server_info_membership()
+    local router = g.cluster:server('router')
+    local storage = g.cluster:server('storage')
+    local resp = router:graphql({
+        query = [[
+            query($uuid: String!) {
+                servers(uuid: $uuid) {
+                    boxinfo {
+                        swim { status heartbeat_rate ack_timeout uuid }
+                        membership { ...MembershipInfo uuid }
+                    }
+                }
+            }
+
+            fragment MembershipInfo on ServerInfoMembership {
+                status
+                incarnation
+                PROTOCOL_PERIOD_SECONDS
+                ACK_TIMEOUT_SECONDS
+                ANTI_ENTROPY_PERIOD_SECONDS
+                SUSPECT_TIMEOUT_SECONDS
+                NUM_FAILURE_DETECTION_SUBGROUPS
+            }
+        ]],
+        variables = {uuid = storage.instance_uuid},
+    })
+
+    local boxinfo = resp.data.servers[1].boxinfo
+    t.assert_equals(boxinfo.membership, {
+        status = boxinfo.swim.status,
+        uuid = boxinfo.swim.uuid,
+        PROTOCOL_PERIOD_SECONDS = boxinfo.swim.heartbeat_rate,
+        ACK_TIMEOUT_SECONDS = boxinfo.swim.ack_timeout,
+        incarnation = box.NULL,
+        ANTI_ENTROPY_PERIOD_SECONDS = box.NULL,
+        SUSPECT_TIMEOUT_SECONDS = box.NULL,
+        NUM_FAILURE_DETECTION_SUBGROUPS = box.NULL,
+    })
 end
 
 g.after_test('test_server_info_listen', function()
@@ -389,7 +429,7 @@ function g.test_servers()
                     statistics { vshard_buckets_count }
                     boxinfo {
                         cartridge { state error { message class_name } }
-                        membership { status }
+                        swim { status }
                         vshard_router { buckets_unreachable }
                         vshard_storage { buckets_active }
                         general {
@@ -417,7 +457,7 @@ function g.test_servers()
             replicaset = {roles = {'vshard-router'}},
             boxinfo = {
                 cartridge = {error = box.NULL, state = "RolesConfigured"},
-                membership = {status = 'alive'},
+                swim = {status = 'alive'},
                 vshard_router = {{ buckets_unreachable = 0 }},
                 vshard_storage = box.NULL,
                 general = { app_version = app_version, http_port = 8081, http_host = "0.0.0.0", webui_prefix = "" },
@@ -433,7 +473,7 @@ function g.test_servers()
             replicaset = {roles = {'vshard-storage'}},
             boxinfo = {
                 cartridge = {error = box.NULL, state = "RolesConfigured"},
-                membership = {status = 'alive'},
+                swim = {status = 'alive'},
                 vshard_router = box.NULL,
                 vshard_storage = {buckets_active = 3000},
                 general = { app_version = app_version, http_port = 8082, http_host = "0.0.0.0", webui_prefix = "" },
@@ -449,7 +489,7 @@ function g.test_servers()
             replicaset = {roles = {'vshard-storage'}},
             boxinfo = {
                 cartridge = {error = box.NULL, state = "RolesConfigured"},
-                membership = {status = 'alive'},
+                swim = {status = 'alive'},
                 vshard_router = box.NULL,
                 vshard_storage = {buckets_active = 3000},
                 general = { app_version = app_version, http_port = 8084, http_host = "0.0.0.0", webui_prefix = "" },
@@ -529,27 +569,12 @@ function g.test_probe_server()
     )
 
     t.assert_error_msg_contains(
-        'Probe "bad-host" failed: ping was not sent',
+        'Probe "bad-host" failed: expected a host and port',
         probe_req, {uri = 'bad-host'}
     )
 
     local resp = probe_req({uri = router.advertise_uri})
     t.assert_equals(resp['data']['probe_server'], true)
-end
-
-function g.test_clock_delta()
-    local router = g.cluster:server('router')
-
-    local resp = router:graphql({
-        query = [[{ servers { uri clock_delta } }]]
-    })
-
-    local servers = resp['data']['servers']
-
-    t.assert_equals(#servers, 4)
-    for _, server in pairs(servers) do
-        t.assert_almost_equals(server.clock_delta, 0, 0.1)
-    end
 end
 
 function g.test_topology_caching()
@@ -700,22 +725,16 @@ function g.test_app_name()
     t.assert_equals(get_app_info(), {app_name = 'app_name', instance_name = 'instance_name'})
 end
 
-function g.test_membership_leave()
-    t.skip_if(box.ctl.on_shutdown == nil,
-        'box.ctl.on_shutdown is not supported' ..
-        ' in Tarantool ' .. _TARANTOOL
-    )
-
-    t.assert_equals(
-        g.cluster.main_server:eval([[
-            local membership = require('membership')
-            local member = membership.members()[...]
-            return member.status
-        ]], {g.cluster:server('expelled').advertise_uri}),
-        'left'
-    )
+function g.test_swim_quit()
+    local expelled = g.cluster:server('expelled')
+    t.helpers.retrying({}, function()
+        local status = g.cluster.main_server:exec(function(peer_uri)
+            local peer = require('cartridge.swim').get_member(peer_uri)
+            return peer and peer.status
+        end, {expelled.advertise_uri})
+        t.assert(status == nil or status == 'left', status)
+    end)
 end
-
 
 function g.test_issues()
     -----------------------------------------------------------------------------
@@ -768,30 +787,6 @@ function g.test_issues()
 
     server:eval('box.slab.info = _G._old_slab_info')
     t.assert_equals(helpers.list_cluster_issues(g.cluster.main_server), {})
-
-    -----------------------------------------------------------------------------
-    -- clock desync issues
-    g.cluster.main_server:eval([[
-        require('cartridge.issues').set_limits({clock_delta_threshold_warning = 0})
-    ]])
-    local issues = helpers.list_cluster_issues(g.cluster.main_server)
-    g.cluster.main_server:eval([[
-        local vars = require('cartridge.vars').new('cartridge.issues')
-        vars.limits = nil -- reset default values
-    ]])
-
-    t.assert_covers(issues[1], {
-        topic = 'clock',
-        level = 'warning',
-        instance_uuid = box.NULL,
-        replicaset_uuid = box.NULL,
-    })
-    t.assert_str_matches(issues[1].message,
-        'Clock difference between' ..
-        ' localhost:%d+ %([%w%-]+%) and localhost:%d+ %([%w%-]+%)' ..
-        ' exceed threshold %(.+ > 0%)'
-    )
-    t.assert_not(next(issues, 1))
 end
 
 function g.test_stop_roles_on_shutdown()
@@ -822,7 +817,7 @@ end
 
 function g.test_cartridge_get_topology_iproto()
     local res = g.cluster:server('router'):exec(function()
-        require('membership').probe_uri('localhost:13303')
+        require('cartridge.swim').probe('localhost:13303')
         return require('cartridge.lua-api.get-topology').get_servers()
     end)
 

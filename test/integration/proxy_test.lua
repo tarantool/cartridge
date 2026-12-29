@@ -33,7 +33,7 @@ g.before_each(function()
     t.helpers.retrying({}, function()
         g.unconfigured:graphql({query = '{ servers {uri} }'})
         local probe = g.unconfigured:call(
-            'package.loaded.membership.probe_uri',
+            'package.loaded.cartridge.admin_probe_server',
             {g.main_server.advertise_uri}
         )
         t.assert_equals(probe, true)

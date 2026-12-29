@@ -26,8 +26,8 @@
 --
 -- Clock:
 --
--- * warning: "Clock difference between ... and ... exceed threshold"
---  `limits.clock_delta_threshold_warning`;
+-- * warning when clock skew between instances exceeds
+--   `limits.clock_delta_threshold_warning` in seconds.
 --
 -- Memory:
 --
@@ -117,7 +117,7 @@ local log = require('log')
 local fun = require('fun')
 local fiber = require('fiber')
 local errors = require('errors')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 
 local pool = require('cartridge.pool')
 local topology = require('cartridge.topology')
@@ -164,7 +164,7 @@ vars:new('instance_uuid')
 vars:new('replicaset_uuid')
 
 local function describe(uri)
-    local member = membership.get_member(uri)
+    local member = swim.get_member(uri)
     if member ~= nil and member.payload.alias ~= nil then
         return string.format('%s (%s)', uri, member.payload.alias)
     else
@@ -650,40 +650,33 @@ local function list_on_cluster()
         ::next_replicaset::
     end
 
-    -- Check clock desynchronization
-
-    local min_delta = 0
-    local max_delta = 0
-    local min_delta_uri = topology_cfg.servers[vars.instance_uuid].uri
-    local max_delta_uri = topology_cfg.servers[vars.instance_uuid].uri
-    local members = membership.members()
-    for _, server_uri in pairs(uri_list) do
-        local member = members[server_uri]
-        if member and member.status == 'alive' and member.clock_delta ~= nil then
-            if member.clock_delta < min_delta then
-                min_delta = member.clock_delta
-                min_delta_uri = server_uri
+    local min_upper, max_lower = 0, 0
+    local min_uri = confapplier.get_advertise_uri()
+    local max_uri = min_uri
+    for _, uri in ipairs(uri_list) do
+        local member = swim.get_member(uri)
+        if member ~= nil and member.clock_delta ~= nil then
+            local lower = member.clock_delta - member.clock_uncertainty
+            local upper = member.clock_delta + member.clock_uncertainty
+            if lower > max_lower then
+                max_lower, max_uri = lower, uri
             end
-
-            if member.clock_delta > max_delta then
-                max_delta = member.clock_delta
-                max_delta_uri = server_uri
+            if upper < min_upper then
+                min_upper, min_uri = upper, uri
             end
         end
     end
 
-    -- difference in seconds
-    local diff = (max_delta - min_delta) * 1e-6
-    if diff > vars.limits.clock_delta_threshold_warning then
+    local min_skew = (max_lower - min_upper) * 1e-6
+    local clock_threshold = vars.limits.clock_delta_threshold_warning
+    if min_skew > clock_threshold then
         table.insert(ret, {
             level = 'warning',
             topic = 'clock',
             message = string.format(
-                'Clock difference between %s and %s' ..
-                ' exceed threshold (%.2g > %g)',
-                describe(min_delta_uri), describe(max_delta_uri),
-                diff, vars.limits.clock_delta_threshold_warning
-            )
+                'Clock difference between %s and %s exceeds threshold (at least %.2g s, limit %g s)',
+                describe(min_uri), describe(max_uri), min_skew, clock_threshold
+            ),
         })
     end
 
@@ -723,7 +716,7 @@ local function list_on_cluster()
 
     -- Check aliens in membership and unrecoverable instances
     local unrecoverable_uuids = {}
-    for uri, member in membership.pairs() do
+    for uri, member in pairs(swim.members()) do
         local uuid = member.payload.uuid
         if member.status == 'alive'
         and uuid ~= nil

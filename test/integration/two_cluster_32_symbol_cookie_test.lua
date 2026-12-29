@@ -24,9 +24,6 @@ g.before_all = function()
                 }},
             }
         },
-        env = {
-            TARANTOOL_SET_COOKIE_HASH_MEMBERSHIP = 'true',
-        }
     })
 
     g.cluster1:start()
@@ -47,17 +44,9 @@ g.before_all = function()
                 }},
             }
         },
-        env = {
-            TARANTOOL_SET_COOKIE_HASH_MEMBERSHIP = 'true',
-        }
     })
 
     g.cluster2.servers[1]:start()
-    -- this instance is seen by the first cluster
-    -- because of membership encryption key
-    -- ignores keys with lenght > 32 symbols
-    -- setting TARANTOOL_SET_COOKIE_HASH_MEMBERSHIP to true
-    -- fixes this bug
 end
 
 g.after_all = function()
@@ -68,9 +57,10 @@ g.after_all = function()
 end
 
 function g.test_two_clusters()
-    local res = g.cluster1.main_server:exec(function()
-        local members = require('membership').members()
-        return members['localhost:13302']
+    local ok, err = g.cluster1.main_server:exec(function()
+        local swim = require('cartridge.swim')
+        return swim.probe('localhost:13302')
     end)
-    t.assert_not(res)
+    t.assert_equals(ok, nil)
+    t.assert_equals(err, 'no response')
 end

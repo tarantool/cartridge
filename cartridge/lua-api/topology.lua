@@ -4,7 +4,7 @@
 
 local checks = require('checks')
 local errors = require('errors')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 
 local pool = require('cartridge.pool')
 local topology = require('cartridge.topology')
@@ -21,7 +21,7 @@ local RefineUriError = errors.new_class('RefineUriError')
 -- @local
 -- @treturn table
 local function get_self()
-    local myself = membership.myself()
+    local myself = swim.self()
     local state, err = confapplier.get_state()
     local app_info = require('cartridge.argparse').get_opts({
         app_name = 'string',
@@ -98,7 +98,7 @@ end
 -- @tparam string uri
 local function probe_server(uri)
     checks('string')
-    local ok, err = membership.probe_uri(uri)
+    local ok, err = swim.probe(uri)
     if not ok then
         return nil, ProbeServerError:new('Probe %q failed: %s', uri, err)
     end

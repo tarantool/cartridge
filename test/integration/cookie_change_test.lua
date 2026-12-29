@@ -38,7 +38,7 @@ local q_set_cookie = [[
     local new_cookie = ...
     cluster_cookie.set_cookie(new_cookie)
 
-    require('membership').set_encryption_key(cluster_cookie.cookie())
+    require('cartridge.swim').set_cookie(cluster_cookie.cookie())
 
     if require('cartridge.failover').is_leader() then
         box.schema.user.passwd(new_cookie)
@@ -98,8 +98,19 @@ function g.test_server_restart()
     local target = g.cluster:server('A-2')
     set_cookie_clusterwide(g.cluster, new_cookie)
 
+    local function get_swim_info()
+        return target:exec(function()
+            return require('cartridge.swim').info()
+        end)
+    end
+    local before = get_swim_info()
+
     target:stop()
     target:start()
+    local after = get_swim_info()
+    t.assert_equals(after.uuid, before.uuid)
+    t.assert_gt(after.generation, before.generation)
+
 
     local cookie = target:eval(q_get_cookie)
     t.assert_equals(cookie, new_cookie)

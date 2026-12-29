@@ -1,7 +1,7 @@
 local module_name = 'cartridge.webui.api-suggestions'
 
 local fun = require('fun')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 local issues = require('cartridge.issues')
 local topology = require('cartridge.topology')
 local confapplier = require('cartridge.confapplier')
@@ -114,10 +114,9 @@ local function force_apply(_, _, info)
     end
 
     for _, uuid, _ in fun.filter(topology.not_disabled, topology_cfg.servers) do
-        local member = membership.get_member(cache.refined_uri[uuid])
+        local member = swim.get_member(cache.refined_uri[uuid])
 
-        if member ~= nil
-        and (member.status == 'alive' or member.status == 'suspect')
+        if swim.is_reachable(member)
         and member.payload.state == 'OperationError'
         then
             reasons_map[uuid] = reasons_map[uuid] or {}

@@ -689,11 +689,7 @@ type Server {
   replicaset: Replicaset
   disabled: Boolean
 
-  """
-  Difference between remote clock and the current one. Obtained from the
-  membership module (SWIM protocol). Positive values mean remote clock are ahead
-  of local, and vice versa. In seconds.
-  """
+  """Estimated clock offset in seconds between this server and the observer."""
   clock_delta: Float
   message: String!
   zone: String
@@ -726,6 +722,7 @@ type ServerInfo {
   storage: ServerInfoStorage!
   network: ServerInfoNetwork!
   replication: ServerInfoReplication!
+  swim: ServerInfoSwim!
   membership: ServerInfoMembership!
 }
 
@@ -824,29 +821,46 @@ type ServerInfoGeneral {
   http_host: String
 }
 
+"""SWIM diagnostics under the legacy field name."""
 type ServerInfoMembership {
-  """Direct ping period"""
-  PROTOCOL_PERIOD_SECONDS: Float
-
-  """Number of members to ping a suspect indirectly"""
-  NUM_FAILURE_DETECTION_SUBGROUPS: Int
-
-  """
-  Value incremented every time the instance became a suspect, dead, or updates its payload
-  """
-  incarnation: Int
-
-  """Status of the instance"""
+  """SWIM status of the instance"""
   status: String
 
-  """ACK message wait time"""
+  """SWIM member identifier"""
+  uuid: String!
+
+  """IPv4 endpoint used by SWIM"""
+  uri: String!
+
+  """Incarnation generation assigned at startup"""
+  generation: Long!
+
+  """Version within the current incarnation generation"""
+  version: Long!
+
+  """Interval between SWIM protocol steps in seconds"""
+  heartbeat_rate: Float!
+
+  """Time to wait for a SWIM acknowledgement in seconds"""
+  ack_timeout: Float!
+
+  """Interval between SWIM protocol steps in seconds"""
+  PROTOCOL_PERIOD_SECONDS: Float
+
+  """Time to wait for a SWIM acknowledgement in seconds"""
   ACK_TIMEOUT_SECONDS: Float
 
-  """Timeout to mark a suspect dead"""
+  """Legacy incarnation counter. Null for SWIM."""
+  incarnation: Int
+
+  """Legacy anti-entropy period. Null for SWIM."""
+  ANTI_ENTROPY_PERIOD_SECONDS: Float
+
+  """Legacy suspicion timeout. Null for SWIM."""
   SUSPECT_TIMEOUT_SECONDS: Float
 
-  """Anti-entropy synchronization period"""
-  ANTI_ENTROPY_PERIOD_SECONDS: Float
+  """Legacy indirect probe group count. Null for SWIM."""
+  NUM_FAILURE_DETECTION_SUBGROUPS: Int
 }
 
 type ServerInfoNetwork {
@@ -999,6 +1013,29 @@ type ServerInfoStorage {
 
   """Background fiber restart delay to follow xlog changes."""
   wal_dir_rescan_delay: Float
+}
+
+type ServerInfoSwim {
+  """Interval between SWIM protocol steps in seconds"""
+  heartbeat_rate: Float!
+
+  """Time to wait for a SWIM acknowledgement in seconds"""
+  ack_timeout: Float!
+
+  """IPv4 endpoint used by SWIM"""
+  uri: String!
+
+  """SWIM member identifier"""
+  uuid: String!
+
+  """SWIM status of the instance"""
+  status: String!
+
+  """Incarnation generation assigned at startup"""
+  generation: Long!
+
+  """Version within the current incarnation generation"""
+  version: Long!
 }
 
 type ServerInfoVshardStorage {

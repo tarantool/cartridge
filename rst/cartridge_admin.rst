@@ -661,23 +661,12 @@ Changing the cluster topology
 
 Upon adding a newly deployed instance to a new or existing replica set:
 
-#.  The cluster validates the configuration update by checking if the new instance
-    is available using the `membership module <https://www.tarantool.io/en/doc/1.10/reference/reference_rock/membership/>`_.
+#.  A cluster instance probes the new instance using Tarantool's built-in
+    ``swim`` module over UDP. The new instance participates in SWIM before
+    calling ``box.cfg``. Its database UUID becomes available after bootstrap.
 
-    ..  note::
-
-        The ``membership`` module works over the UDP protocol and can operate before
-        the ``box.cfg`` function is called.
-
-    All the nodes in the cluster must be healthy for validation success.
-
-#.  The new instance waits until another instance in the cluster receives the
-    configuration update and discovers it, again, using the ``membership`` module.
-    On this step, the new instance does not have a UUID yet.
-
-#.  Once the instance realizes its presence is known to the cluster, it calls
-    the `box.cfg <https://www.tarantool.io/en/doc/latest/reference/reference_lua/box_cfg/>`__
-    function and starts living its life.
+#.  The cluster validates the topology update and sends the configuration to
+    the new instance. The instance calls ``box.cfg`` and starts its roles.
 
 An optimal strategy for connecting new nodes to the cluster is to deploy a new
 zero-weight replica set instance by instance, and then increase the weight.
@@ -1607,10 +1596,6 @@ Cartridge displays cluster and instances issues in WebUI:
     *   **warning**: "Consistency on ... isn't reached yet" -- wait for the switchover to finish
         or try to restart an instance;
 
-*   Clock:
-
-    *   **warning**: "Clock difference between ... and ... exceed threshold" -- ``limits.clock_delta_threshold_warning``;
-
 *   Memory:
 
     *   **critical**: "Running out of memory on ..." -- when all 3 metrics
@@ -1672,10 +1657,8 @@ Cartridge displays cluster and instances issues in WebUI:
 *   Alien members:
 
     *   **warning**: "Instance ... with alien uuid is in the membership" --
-        when two separate clusters share the same cluster cookie or
-        when two clustes have the same first 32 symbols of cluster cookie.
-        You need to change the cluster cookie on one of the clusters or set
-        ``set_cookie_hash_membership`` in ``cartridge.cfg`` to ``true``;
+        when two separate clusters share the same cluster cookie.
+        Change the cluster cookie on one of the clusters.
 
     ..  image:: images/cartridge-issues-alien-uuid.png
         :align: left
@@ -1993,7 +1976,7 @@ a broken cluster). To do it, perform next actions:
 
         cluster_cookie.set_cookie(new_cookie)
 
-        require('membership').set_encryption_key(cluster_cookie.cookie())
+        assert(require('cartridge.swim').set_cookie(cluster_cookie.cookie()))
 
         if require('cartridge.failover').is_leader() then
             box.schema.user.passwd(new_cookie)
@@ -2015,49 +1998,51 @@ a broken cluster). To do it, perform next actions:
         local clusterwide_config = confapplier.get_active_config()
         return confapplier.apply_config(clusterwide_config)
 
-.. _cartridge-membership-change-encription-key:
+.. _cartridge-swim-settings:
 
 -------------------------------------------------------------------------------
-Changing membership encryption key
+SWIM discovery and health checks
 -------------------------------------------------------------------------------
 
-Since Cartridge 2.11.0 you can use hash of cluster cookie instead
-of plian cookie as encryption key in membership.
+Cartridge uses Tarantool's built-in ``swim`` module. The host in
+``advertise_uri`` must resolve to a local IPv4 address. Open UDP on the
+advertised port for SWIM and TCP on the same port for database connections.
+Cartridge advertises the original hostname in its SWIM payload.
 
-To migrate to this feature, perform next actions:
+Cartridge discovers peers on the local network through UDP broadcast at
+startup, using port 3301, the advertised port and its neighbouring ports.
+Set ``TARANTOOL_SWIM_BROADCAST=false`` to disable startup discovery. Use
+``cartridge.admin_probe_server(uri)`` to discover a peer explicitly. After
+bootstrap, Cartridge retries discovery of unavailable peers from the cluster
+configuration, resolving their hostnames again as needed.
 
-#.  Set new encryption key on each instance:
+Cartridge exchanges timestamps in SWIM payloads to estimate clock offsets.
+``servers.clock_delta`` reports the estimated offset in seconds relative to the
+instance measuring it. A clock warning appears when the measured skew between
+two reachable instances exceeds ``TARANTOOL_CLOCK_DELTA_THRESHOLD_WARNING``
+after accounting for round-trip uncertainty. The default is 5 seconds.
 
-    ..  code-block:: lua
+Set ``swim_heartbeat_rate``, ``swim_ack_timeout`` and ``swim_probe_timeout`` in
+``cartridge.cfg`` to tune the protocol step interval, acknowledgement wait and
+explicit discovery deadline, respectively. All values are in seconds. Keep the
+acknowledgement wait shorter than the heartbeat interval on Tarantool 2.11.
+The cluster's ``failover_timeout`` sets a separate grace period after a peer
+becomes suspected. See :ref:`cartridge-failover` for the effect of fencing.
 
-        local cluster_cookie = require('cartridge.cluster-cookie')
-        local digest = require('digest')
-        local membership = require('membership')
+GraphQL exposes the local SWIM status and configuration through
+``boxinfo.swim`` and ``boxinfo.membership``. In ``boxinfo.membership``,
+``PROTOCOL_PERIOD_SECONDS`` and ``ACK_TIMEOUT_SECONDS`` report the SWIM
+heartbeat interval and acknowledgement wait. Legacy fields without a SWIM
+equivalent return ``null``.
 
-        membership.set_encryption_key(digest.md5_hex(cluster_cookie.cookie()))
+SWIM derives its AES-256 key from the SHA-256 hash of the full cluster cookie.
+When changing the cookie, update the SWIM key on every instance as described
+above.
 
-#.  Set param ``set_cookie_hash_membership`` in ``cartridge.cfg`` to ``true``
-    in your ``init.lua`` file, or use environment variables. Don't forget to
-    persist this setting.
-
-.. _cartridge-membership-remove-expelled:
-
--------------------------------------------------------------------------------
-Getting rid of expelled instances in membership
--------------------------------------------------------------------------------
-
-Sometimes, expelled instances can remain in the membership, e. g. when they
-weren't finished correctly before being expelled. Those instances **can't**
-cause any harm, but they can be annoying when reading membership members list.
-If you are being bothered by those instances in membership, you can remove them
-with the option ``cartridge.cfg({exclude_expelled_members = true})`` or with env
-`TARANTOOL_EXCLUDE_EXPELLED_MEMBERS` or with command-line argument
-`--exclude-expelled-members`.
-
-Enabling this option will remove *stopped* expelled instances from the membership list.
-Note that *alive* expelled instances and any instances that have the same
-``membership_encryption_key`` and which can ping your cluster (like newly launched
-instances which are not in the topology yet) will remain in the membership list.
+Set ``exclude_expelled_members = true`` to remove existing SWIM peers outside
+the topology when applying the cluster configuration. Discovery can add live
+peers for joining. Peers outside the topology are removed when they become
+suspected, leave or die.
 
 .. _cartridge-fix-config:
 

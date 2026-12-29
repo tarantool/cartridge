@@ -101,8 +101,6 @@ local function get_info(uri)
             end
         end
 
-        local membership_myself = require('membership').myself()
-        local membership_options = require('membership.options')
 
         local vshard = require('vshard')
 
@@ -179,6 +177,11 @@ local function get_info(uri)
             end
         end
 
+        local swim_info = require('cartridge.swim').info()
+        local membership_info = table.copy(swim_info)
+        membership_info.PROTOCOL_PERIOD_SECONDS = swim_info.heartbeat_rate
+        membership_info.ACK_TIMEOUT_SECONDS = swim_info.ack_timeout
+
         local ret = {
             general = {
                 version = (package and (package .. ' ') or '') .. box_info.version,
@@ -254,15 +257,8 @@ local function get_info(uri)
                 state = server_state,
                 error = server_error,
             },
-            membership = {
-                status = membership_myself.status,
-                incarnation = membership_myself.incarnation,
-                PROTOCOL_PERIOD_SECONDS = membership_options.PROTOCOL_PERIOD_SECONDS,
-                ACK_TIMEOUT_SECONDS = membership_options.ACK_TIMEOUT_SECONDS,
-                ANTI_ENTROPY_PERIOD_SECONDS = membership_options.ANTI_ENTROPY_PERIOD_SECONDS,
-                SUSPECT_TIMEOUT_SECONDS = membership_options.SUSPECT_TIMEOUT_SECONDS,
-                NUM_FAILURE_DETECTION_SUBGROUPS = membership_options.NUM_FAILURE_DETECTION_SUBGROUPS,
-            },
+            swim = swim_info,
+            membership = membership_info,
             vshard_router = router_info,
             vshard_storage = storage_info,
             crud = get_crud_info(),

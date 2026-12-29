@@ -65,7 +65,9 @@ g.before_all(function()
             vars.clusterwide_config = ClusterwideConfig.new({
                 ['topology.yml'] = yaml.encode(topology_cfg)
             }):lock()
-            require('membership').set_payload = function() end
+            local swim = require('cartridge.swim')
+            swim.set_payload = function() end
+            swim.set_failover_timeout = function() return true end
             local failover = require('cartridge.failover')
             _G.box = {
                 cfg = setmetatable({
@@ -87,7 +89,7 @@ g.before_all(function()
             }
             failover.cfg(vars.clusterwide_config)
 
-            package.loaded['membership'].get_member = function(uri)
+            package.loaded['cartridge.swim'].get_member = function(uri)
                 return members[uri]
             end
         end)

@@ -350,7 +350,7 @@ function Cluster:join_server(server)
     if self.main_server then
         self:retrying({}, function()
             self.main_server.net_box:eval(
-                "assert(require('membership').probe_uri(...))",
+                "assert(require('cartridge.swim').probe(...))",
                 {server.advertise_uri}
             )
         end)

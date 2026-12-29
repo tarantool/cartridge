@@ -335,6 +335,8 @@ export type MutationApicluster = {
   /** Edit an existing user */
   edit_user?: Maybe<User>;
   edit_vshard_options: VshardGroup;
+  /** Enable listed servers by uuid */
+  enable_servers?: Maybe<Array<Maybe<Server>>>;
   /** Enable or disable automatic failover. Returns new state. (Deprecated since v2.0.2-2) */
   failover: Scalars['Boolean'];
   /** Configure automatic failover. */
@@ -406,6 +408,7 @@ export type MutationApiclusterEdit_UserArgs = {
 export type MutationApiclusterEdit_Vshard_OptionsArgs = {
   collect_bucket_garbage_interval?: InputMaybe<Scalars['Float']>;
   collect_lua_garbage?: InputMaybe<Scalars['Boolean']>;
+  connection_fetch_schema?: InputMaybe<Scalars['Boolean']>;
   name: Scalars['String'];
   rebalancer_disbalance_threshold?: InputMaybe<Scalars['Float']>;
   rebalancer_max_receiving?: InputMaybe<Scalars['Int']>;
@@ -414,6 +417,11 @@ export type MutationApiclusterEdit_Vshard_OptionsArgs = {
   sched_move_quota?: InputMaybe<Scalars['Long']>;
   sched_ref_quota?: InputMaybe<Scalars['Long']>;
   sync_timeout?: InputMaybe<Scalars['Float']>;
+};
+
+/** Cluster management */
+export type MutationApiclusterEnable_ServersArgs = {
+  uuids?: InputMaybe<Array<Scalars['String']>>;
 };
 
 /** Cluster management */
@@ -545,11 +553,7 @@ export type Server = {
   __typename?: 'Server';
   alias?: Maybe<Scalars['String']>;
   boxinfo?: Maybe<ServerInfo>;
-  /**
-   * Difference between remote clock and the current one. Obtained from the
-   * membership module (SWIM protocol). Positive values mean remote clock are ahead
-   * of local, and vice versa. In seconds.
-   */
+  /** Estimated clock offset in seconds between this server and the observer. */
   clock_delta?: Maybe<Scalars['Float']>;
   disabled?: Maybe<Scalars['Boolean']>;
   /** Is allowed to elect this instance as leader */
@@ -579,6 +583,7 @@ export type ServerInfo = {
   network: ServerInfoNetwork;
   replication: ServerInfoReplication;
   storage: ServerInfoStorage;
+  swim: ServerInfoSwim;
   /** List of vshard router parameters */
   vshard_router?: Maybe<Array<Maybe<VshardRouter>>>;
   vshard_storage?: Maybe<ServerInfoVshardStorage>;
@@ -586,18 +591,18 @@ export type ServerInfo = {
 
 export type ServerInfoCartridge = {
   __typename?: 'ServerInfoCartridge';
+  /** DDL version */
+  ddl_version?: Maybe<Scalars['String']>;
   /** Error details if instance is in failure state */
   error?: Maybe<Error>;
+  /** List of rocks and their versions */
+  rocks?: Maybe<Array<Maybe<Scalars['String']>>>;
   /** Current instance state */
   state: Scalars['String'];
   /** Cartridge version */
   version: Scalars['String'];
   /** VShard version */
   vshard_version?: Maybe<Scalars['String']>;
-  /** DDL version */
-  ddl_version?: Maybe<Scalars['String']>;
-  /** Rocks versions */
-  rocks?: Maybe<Array<Maybe<Scalars['String']>>>;
 };
 
 export type ServerInfoCrud = {
@@ -655,22 +660,35 @@ export type ServerInfoGeneral = {
   worker_pool_threads?: Maybe<Scalars['Int']>;
 };
 
+/** SWIM diagnostics under the legacy field name. */
 export type ServerInfoMembership = {
   __typename?: 'ServerInfoMembership';
-  /** ACK message wait time */
+  /** Time to wait for a SWIM acknowledgement in seconds */
   ACK_TIMEOUT_SECONDS?: Maybe<Scalars['Float']>;
-  /** Anti-entropy synchronization period */
+  /** Legacy anti-entropy period. Null for SWIM. */
   ANTI_ENTROPY_PERIOD_SECONDS?: Maybe<Scalars['Float']>;
-  /** Number of members to ping a suspect indirectly */
+  /** Legacy indirect probe group count. Null for SWIM. */
   NUM_FAILURE_DETECTION_SUBGROUPS?: Maybe<Scalars['Int']>;
-  /** Direct ping period */
+  /** Interval between SWIM protocol steps in seconds */
   PROTOCOL_PERIOD_SECONDS?: Maybe<Scalars['Float']>;
-  /** Timeout to mark a suspect dead */
+  /** Legacy suspicion timeout. Null for SWIM. */
   SUSPECT_TIMEOUT_SECONDS?: Maybe<Scalars['Float']>;
-  /** Value incremented every time the instance became a suspect, dead, or updates its payload */
+  /** Time to wait for a SWIM acknowledgement in seconds */
+  ack_timeout: Scalars['Float'];
+  /** Incarnation generation assigned at startup */
+  generation: Scalars['Long'];
+  /** Interval between SWIM protocol steps in seconds */
+  heartbeat_rate: Scalars['Float'];
+  /** Legacy incarnation counter. Null for SWIM. */
   incarnation?: Maybe<Scalars['Int']>;
-  /** Status of the instance */
+  /** SWIM status of the instance */
   status?: Maybe<Scalars['String']>;
+  /** IPv4 endpoint used by SWIM */
+  uri: Scalars['String'];
+  /** SWIM member identifier */
+  uuid: Scalars['String'];
+  /** Version within the current incarnation generation */
+  version: Scalars['Long'];
 };
 
 export type ServerInfoNetwork = {
@@ -763,6 +781,24 @@ export type ServerInfoStorage = {
   wal_mode?: Maybe<Scalars['String']>;
   /** Limit the pace at which replica submits new transactions to WAL */
   wal_queue_max_size?: Maybe<Scalars['Long']>;
+};
+
+export type ServerInfoSwim = {
+  __typename?: 'ServerInfoSwim';
+  /** Time to wait for a SWIM acknowledgement in seconds */
+  ack_timeout: Scalars['Float'];
+  /** Incarnation generation assigned at startup */
+  generation: Scalars['Long'];
+  /** Interval between SWIM protocol steps in seconds */
+  heartbeat_rate: Scalars['Float'];
+  /** SWIM status of the instance */
+  status: Scalars['String'];
+  /** IPv4 endpoint used by SWIM */
+  uri: Scalars['String'];
+  /** SWIM member identifier */
+  uuid: Scalars['String'];
+  /** Version within the current incarnation generation */
+  version: Scalars['Long'];
 };
 
 export type ServerInfoVshardStorage = {
@@ -903,6 +939,8 @@ export type VshardGroup = {
    * @deprecated Has no effect anymore
    */
   collect_lua_garbage?: Maybe<Scalars['Boolean']>;
+  /** Connection "fetch_schema" option */
+  connection_fetch_schema: Scalars['Boolean'];
   /** Group name */
   name: Scalars['String'];
   /** A maximum bucket disbalance threshold, in percent */
@@ -1185,19 +1223,19 @@ export type ServerDetailsFieldsFragment = {
     cartridge: {
       __typename?: 'ServerInfoCartridge';
       version: string;
-      vshard_version: string | null;
-      ddl_version: string | null;
-      rocks: Array<string | null> | null;
+      vshard_version?: string | null;
+      ddl_version?: string | null;
+      rocks?: Array<string | null> | null;
     };
-    membership: {
-      __typename?: 'ServerInfoMembership';
-      status?: string | null;
-      incarnation?: number | null;
-      PROTOCOL_PERIOD_SECONDS?: number | null;
-      ACK_TIMEOUT_SECONDS?: number | null;
-      ANTI_ENTROPY_PERIOD_SECONDS?: number | null;
-      SUSPECT_TIMEOUT_SECONDS?: number | null;
-      NUM_FAILURE_DETECTION_SUBGROUPS?: number | null;
+    swim: {
+      __typename?: 'ServerInfoSwim';
+      status: string;
+      uri: string;
+      uuid: string;
+      generation: number;
+      version: number;
+      heartbeat_rate: number;
+      ack_timeout: number;
     };
     vshard_router?: Array<{
       __typename?: 'VshardRouter';
@@ -1319,19 +1357,19 @@ export type InstanceDataQuery = {
       cartridge: {
         __typename?: 'ServerInfoCartridge';
         version: string;
-        vshard_version: string | null;
-        ddl_version: string | null;
-        rocks: Array<string | null> | null;
+        vshard_version?: string | null;
+        ddl_version?: string | null;
+        rocks?: Array<string | null> | null;
       };
-      membership: {
-        __typename?: 'ServerInfoMembership';
-        status?: string | null;
-        incarnation?: number | null;
-        PROTOCOL_PERIOD_SECONDS?: number | null;
-        ACK_TIMEOUT_SECONDS?: number | null;
-        ANTI_ENTROPY_PERIOD_SECONDS?: number | null;
-        SUSPECT_TIMEOUT_SECONDS?: number | null;
-        NUM_FAILURE_DETECTION_SUBGROUPS?: number | null;
+      swim: {
+        __typename?: 'ServerInfoSwim';
+        status: string;
+        uri: string;
+        uuid: string;
+        generation: number;
+        version: number;
+        heartbeat_rate: number;
+        ack_timeout: number;
       };
       vshard_router?: Array<{
         __typename?: 'VshardRouter';
@@ -1432,7 +1470,7 @@ export type InstanceDataQuery = {
     __typename?: '__Type';
     fields?: Array<{ __typename?: '__Field'; name: string; description?: string | null }> | null;
   } | null;
-  descriptionMembership?: {
+  descriptionSwim?: {
     __typename?: '__Type';
     fields?: Array<{ __typename?: '__Field'; name: string; description?: string | null }> | null;
   } | null;
@@ -1486,19 +1524,19 @@ export type BoxInfoQuery = {
       cartridge: {
         __typename?: 'ServerInfoCartridge';
         version: string;
-        vshard_version: string | null;
-        ddl_version: string | null;
-        rocks: Array<string | null> | null;
+        vshard_version?: string | null;
+        ddl_version?: string | null;
+        rocks?: Array<string | null> | null;
       };
-      membership: {
-        __typename?: 'ServerInfoMembership';
-        status?: string | null;
-        incarnation?: number | null;
-        PROTOCOL_PERIOD_SECONDS?: number | null;
-        ACK_TIMEOUT_SECONDS?: number | null;
-        ANTI_ENTROPY_PERIOD_SECONDS?: number | null;
-        SUSPECT_TIMEOUT_SECONDS?: number | null;
-        NUM_FAILURE_DETECTION_SUBGROUPS?: number | null;
+      swim: {
+        __typename?: 'ServerInfoSwim';
+        status: string;
+        uri: string;
+        uuid: string;
+        generation: number;
+        version: number;
+        heartbeat_rate: number;
+        ack_timeout: number;
       };
       vshard_router?: Array<{
         __typename?: 'VshardRouter';
@@ -1923,6 +1961,16 @@ export type GetFailoverParamsQuery = {
       } | null;
       tarantool_params?: { __typename?: 'FailoverStateProviderCfgTarantool'; uri: string; password: string } | null;
     };
+  } | null;
+};
+
+export type GetStateProviderStatusQueryVariables = Exact<{ [key: string]: never }>;
+
+export type GetStateProviderStatusQuery = {
+  __typename?: 'Query';
+  cluster?: {
+    __typename?: 'Apicluster';
+    failover_state_provider_status: Array<{ __typename?: 'StateProviderStatus'; uri: string; status: boolean } | null>;
   } | null;
 };
 

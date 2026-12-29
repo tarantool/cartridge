@@ -22,25 +22,7 @@ g.after_each(function()
 end)
 
 local function mock()
-    local fiber = require('fiber')
     local fn_true = function() return true end
-
-    package.loaded['membership'] = {
-        init = fn_true,
-        probe_uri = fn_true,
-        broadcast = fn_true,
-        set_payload = fn_true,
-        set_encryption_key = fn_true,
-        subscribe = function() return fiber.cond() end,
-        myself = function()
-            return {
-                uri = '127.0.0.1:0',
-                status = 1,
-                incarnation = 1,
-                payload = {},
-            }
-        end,
-    }
 
     package.loaded['cartridge.remote-control'] = {
         bind = fn_true,
@@ -122,10 +104,9 @@ g.test_advertise_uri = function()
         t.assert_equals(ok, nil)
         t.assert_covers(err, {
             class_name = 'CartridgeCfgError',
-            err = 'Socket bind error (13301/udp): ' ..
-                errno.strerror(assert(errno.EADDRINUSE)),
         })
 
+        t.assert_str_contains(err.err, errno.strerror(errno.EADDRINUSE))
         _sock:close()
     end)
 
@@ -141,8 +122,8 @@ g.test_advertise_uri = function()
         t.assert_equals(ok, nil)
         t.assert_covers(err, {
             class_name = 'CartridgeCfgError',
-            err = 'Can not ping myself: ping was not sent',
         })
+        t.assert_str_contains(err.err, 'could not resolve IPv4 address for invalid-host:13301')
     end)
 end
 
@@ -203,7 +184,7 @@ end
 g.test_issues_limits = function()
     helpers.run_remotely(g.server, function()
         local t = require('luatest')
-        os.setenv('TARANTOOL_CLOCK_DELTA_THRESHOLD_WARNING', '-1')
+        os.setenv('TARANTOOL_FRAGMENTATION_THRESHOLD_WARNING', '-1')
 
         local ok, err = require('cartridge').cfg({
             swim_broadcast = false,
@@ -216,13 +197,13 @@ g.test_issues_limits = function()
         t.assert_equals(ok, nil)
         t.assert_covers(err, {
             class_name = 'ValidateConfigError',
-            err = 'limits.clock_delta_threshold_warning must be in range [0, inf]',
+            err = 'limits.fragmentation_threshold_warning must be in range [0, 1]',
         })
     end)
 end
 g.after_test('test_issues_limits', function()
     helpers.run_remotely(g.server, function()
-        os.setenv('TARANTOOL_CLOCK_DELTA_THRESHOLD_WARNING', nil)
+        os.setenv('TARANTOOL_FRAGMENTATION_THRESHOLD_WARNING', nil)
     end)
 end)
 
@@ -423,56 +404,38 @@ end
 -- resolve_dns ----------------------------------------------------------------
 -------------------------------------------------------------------------------
 
-g.test_dns_resolve_timeout = function()
+g.test_swim_options = function()
     helpers.run_remotely(g.server, mock)
     helpers.run_remotely(g.server, function()
         local t = require('luatest')
-        local fiber = require('fiber')
-        t.assert_not(package.loaded['cartridge'])
-        t.assert_not(package.loaded['cartridge.confapplier'])
-        local membership = assert(package.loaded.membership)
-
-        os.setenv('TARANTOOL_PROBE_URI_TIMEOUT', '0.3')
-        membership.probe_uri = function() return false, 'go away' end
-
-        local start_time = fiber.clock()
-        local ok, err = require('cartridge').cfg({
+        local opts = {
             advertise_uri = '127.0.0.1:0',
             http_enabled = false,
+            swim_broadcast = false,
+            swim_ack_timeout = 0,
             workdir = os.getenv('TARANTOOL_WORKDIR'),
             roles = {},
-        })
-
-
+        }
+        local ok, err = require('cartridge').cfg(opts)
         t.assert_equals(ok, nil)
         t.assert_covers(err, {
             class_name = 'CartridgeCfgError',
-            err = 'Can not ping myself: go away',
+            err = 'Failed to initialize SWIM: swim_ack_timeout must be positive and finite',
         })
 
-        t.assert(fiber.clock() - start_time > 0.3,
-            'Waited time < probe_uri_timeout')
-    end)
-
-    helpers.run_remotely(g.server, function()
-        local t = require('luatest')
-        local fiber = require('fiber')
-        local membership = assert(package.loaded.membership)
-
-        fiber.new(function()
-            -- sleep time < probe_uri_timeout == 0.3
-            fiber.sleep(0.1)
-            membership.probe_uri = function() return true end
-        end)
-
-        local ok, err = require('cartridge').cfg({
-            advertise_uri = '127.0.0.1:0',
-            http_enabled = false,
-            workdir = os.getenv('TARANTOOL_WORKDIR'),
-            roles = {},
+        opts.swim_ack_timeout = 1
+        local ok, err = require('cartridge').cfg(opts)
+        t.assert_equals(ok, nil)
+        t.assert_covers(err, {
+            class_name = 'CartridgeCfgError',
+            err = 'Failed to initialize SWIM: swim_ack_timeout must be less than swim_heartbeat_rate',
         })
 
-        t.assert(ok, err)
+        opts.swim_ack_timeout = 0.1
+        t.assert(require('cartridge').cfg(opts))
+        local swim = require('cartridge.swim')
+        t.assert_not_equals(swim.self().uri, '127.0.0.1:0')
+        t.assert_equals(swim.info().ack_timeout, 0.1)
     end)
 end
 
@@ -484,8 +447,8 @@ g.test_positive = function()
     helpers.run_remotely(g.server, function()
         local t = require('luatest')
         local fun = require('fun')
-        local membership = assert(package.loaded.membership)
-        membership.broadcast = function() error('Forbidden', 0) end
+        local swim = require('cartridge.swim')
+        swim.broadcast = function() error('Forbidden', 0) end
 
         local opts = {
             workdir = os.getenv('TARANTOOL_WORKDIR'),
@@ -505,8 +468,12 @@ g.test_positive = function()
 
         local service = require('cartridge.service-registry')
         local httpd = service.get('httpd')
+        local address = setmetatable(httpd.tcp_server:name(), nil)
+        if address.protocol == 6 then
+            address.protocol = 'tcp'
+        end
         t.assert_equals(
-            setmetatable(httpd.tcp_server:name(), nil),
+            address,
             {
                 protocol = "tcp",
                 family = "AF_INET",
@@ -534,8 +501,8 @@ g.test_webui_prefix = function()
     helpers.run_remotely(g.server, function()
         local t = require('luatest')
         local fun = require('fun')
-        local membership = assert(package.loaded.membership)
-        membership.broadcast = function() error('Forbidden', 0) end
+        local swim = require('cartridge.swim')
+        swim.broadcast = function() error('Forbidden', 0) end
 
         local opts = {
             workdir = os.getenv('TARANTOOL_WORKDIR'),
@@ -556,8 +523,12 @@ g.test_webui_prefix = function()
 
         local service = require('cartridge.service-registry')
         local httpd = service.get('httpd')
+        local address = setmetatable(httpd.tcp_server:name(), nil)
+        if address.protocol == 6 then
+            address.protocol = 'tcp'
+        end
         t.assert_equals(
-            setmetatable(httpd.tcp_server:name(), nil),
+            address,
             {
                 protocol = "tcp",
                 family = "AF_INET",
@@ -609,8 +580,8 @@ g.test_advertise_uri_error = function()
         })
         t.assert_equals(ok, nil)
         t.assert_covers(err, {
-            class_name = 'InitError',
-            err = 'Could not resolve advertise uri 127.0.0.1:0'
+            class_name = 'CartridgeCfgError',
+            err = 'Failed to initialize SWIM: could not resolve IPv4 address for 127.0.0.1:0: error',
         })
         package.loaded.socket.getaddrinfo = getaddrinfo
     end)

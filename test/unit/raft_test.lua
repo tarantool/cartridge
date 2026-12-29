@@ -114,7 +114,7 @@ for test_name, test_data in pairs(test_cases) do
                 end,
                 error = _G.old_box.error,
             }
-            require('membership').set_payload = function() end
+            require('cartridge.swim').set_payload = function() end
 
         end, {test_data})
     end)

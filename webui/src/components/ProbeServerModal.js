@@ -62,9 +62,7 @@ class ProbeServerModal extends React.PureComponent<ProbeServerModalProps> {
               }}
               onSubmit={handleSubmit}
             >
-              <Text className={styles.text}>
-                {"Probe a server if it wasn't discovered automatically by UDP broadcast."}
-              </Text>
+              <Text className={styles.text}>Enter the advertised URI of a server to discover it through SWIM.</Text>
               <LabeledInput
                 autoFocus
                 label="Server URI to probe"

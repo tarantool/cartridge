@@ -38,8 +38,8 @@ local function get_params()
     --   Supported state providers are "tarantool" and "etcd2".
     -- @tfield number failover_timeout
     --   (added in v2.3.0-52)
-    --   Timeout (in seconds), used by membership to
-    --   mark `suspect` members as `dead` (default: 20)
+    --   Grace period in seconds after SWIM first suspects a peer (default: 20).
+    --   Zero disables the grace period.
     -- @tfield ?table tarantool_params
     --   (added in v2.0.2-2)
     -- @tfield string tarantool_params.uri

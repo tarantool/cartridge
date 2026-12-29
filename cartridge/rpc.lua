@@ -7,7 +7,7 @@ local checks = require('checks')
 local json = require('json')
 local errors = require('errors')
 local netbox = require('net.box')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 
 local pool = require('cartridge.pool')
 local utils = require('cartridge.utils')
@@ -74,7 +74,7 @@ end
 -- @tparam ?boolean opts.healthy_only
 --   The member is considered healthy if
 --   it reports either `ConfiguringRoles` or `RolesConfigured` state
---   and its SWIM status is either `alive` or `suspect`
+--   and its SWIM status is either `alive` or `suspected`
 --   (added in v1.1.0-11, default: **true**)
 -- @tparam ?table opts.labels
 --   Filter instances that have the specified labels. Adding labels is possible via the
@@ -162,7 +162,7 @@ local function get_connection(role_name, opts)
         prefer_local = true
     end
 
-    local myself = membership.myself()
+    local myself = swim.self()
     if prefer_local and utils.table_find(candidates, myself.uri) then
         return netbox.self
     end

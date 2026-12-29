@@ -31,7 +31,7 @@ local fiber = require('fiber')
 local clock = require('clock')
 local checks = require('checks')
 local errors = require('errors')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 
 local vars = require('cartridge.vars').new('cartridge.failover')
 local pool = require('cartridge.pool')
@@ -58,7 +58,7 @@ vars:new('mode')
 vars:new('all_roles')
 vars:new('instance_uuid')
 vars:new('replicaset_uuid')
-vars:new('membership_notification', membership.subscribe())
+vars:new('swim_notification', swim.notification())
 vars:new('consistency_needed', false)
 -- True when the appointed leader must call box.ctl.promote()
 -- to become the actual Tarantool leader.
@@ -188,10 +188,9 @@ local function _get_appointments_eventual_mode(topology_cfg)
 
         for _, instance_uuid in ipairs(leaders) do
             local server = topology_cfg.servers[instance_uuid]
-            local member = membership.get_member(server.uri)
+            local member = swim.get_member(server.uri)
 
-            if member ~= nil
-            and (member.status == 'alive' or member.status == 'suspect')
+            if swim.is_reachable(member)
             and member.payload.uuid == instance_uuid
             and (
                 member.payload.state == 'ConfiguringRoles' or
@@ -295,7 +294,7 @@ local function accept_appointments(appointments)
 
     if changed then
         vars.cache.active_leaders = active_leaders
-        membership.set_payload('leader_uuid', active_leaders[vars.replicaset_uuid])
+        swim.set_payload({leader_uuid = active_leaders[vars.replicaset_uuid] or box.NULL})
     end
 
     return changed
@@ -387,7 +386,7 @@ local function fencing_healthcheck()
     for _, instance_uuid in ipairs(leaders_order) do
         local server = assert(topology_cfg.servers[instance_uuid])
 
-        local member = membership.get_member(server.uri)
+        local member = swim.get_member(server.uri)
 
         if member ~= nil
         and (member.status == 'alive')
@@ -909,6 +908,7 @@ local function cfg(clusterwide_config, opts)
     vars.clusterwide_config = clusterwide_config
     local topology_cfg = clusterwide_config:get_readonly('topology')
     local failover_cfg = topology.get_failover_params(topology_cfg)
+    swim.set_failover_timeout(failover_cfg.failover_timeout)
     if box.cfg.election_mode == 'manual' then
         validate_manual_election_mode_config(topology_cfg, failover_cfg)
     end
@@ -947,11 +947,13 @@ local function cfg(clusterwide_config, opts)
         vars.fencing_enabled = false
         vars.consistency_needed = false
         vars.promote_for_leader_required = false
+        local observed_at = fiber.clock()
         first_appointments = _get_appointments_eventual_mode(topology_cfg)
 
         vars.failover_fiber = fiber.new(failover_loop, {
             get_appointments = function()
-                vars.membership_notification:wait()
+                swim.wait_for_change(observed_at)
+                observed_at = fiber.clock()
                 return _get_appointments_eventual_mode(topology_cfg)
             end,
         })
@@ -1111,7 +1113,7 @@ local function cfg(clusterwide_config, opts)
         first_appointments = raft_failover.get_appointments(topology_cfg)
         vars.failover_fiber = fiber.new(failover_loop, {
             get_appointments = function()
-                vars.membership_notification:wait()
+                vars.swim_notification:wait()
                 return raft_failover.get_appointments(topology_cfg)
             end,
         })
@@ -1122,9 +1124,6 @@ local function cfg(clusterwide_config, opts)
             failover_cfg.mode
         )
     end
-
-    require("membership.options").SUSPECT_TIMEOUT_SECONDS =
-        failover_cfg.failover_timeout
 
     accept_appointments(first_appointments)
 

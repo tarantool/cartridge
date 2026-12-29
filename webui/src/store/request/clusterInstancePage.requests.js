@@ -19,7 +19,7 @@ export function getInstanceData({ instanceUUID }) {
         descriptionNetwork,
         descriptionReplication,
         descriptionStorage,
-        descriptionMembership,
+        descriptionSwim,
         descriptionVshardRouter,
         descriptionVshardStorage,
       }) => {
@@ -53,7 +53,7 @@ export function getInstanceData({ instanceUUID }) {
             network: descriptionsByName(descriptionNetwork),
             replication: descriptionsByName(descriptionReplication),
             storage: descriptionsByName(descriptionStorage),
-            membership: descriptionsByName(descriptionMembership),
+            swim: descriptionsByName(descriptionSwim),
             vshard_router: descriptionsByName(descriptionVshardRouter),
             vshard_storage: descriptionsByName(descriptionVshardStorage),
           },

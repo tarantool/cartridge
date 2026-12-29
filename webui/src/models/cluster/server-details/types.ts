@@ -9,7 +9,7 @@ export type ServerDetailsDescriptionsNames =
   | 'replication'
   | 'storage'
   | 'network'
-  | 'membership'
+  | 'swim'
   | 'vshard_router'
   | 'vshard_storage';
 

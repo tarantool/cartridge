@@ -4,7 +4,7 @@
 local mod_name = 'cartridge.lua-api.get-topology'
 
 local fun = require('fun')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 
 local utils = require('cartridge.utils')
 local roles = require('cartridge.roles')
@@ -57,12 +57,9 @@ local lua_api_proxy = require('cartridge.lua-api.proxy')
 --   Circular reference to a replicaset.
 -- @tfield number priority
 --   Leadership priority for automatic failover.
--- @tfield number clock_delta
---   Difference between remote clock and the current one (in
---   seconds), obtained from the membership module (SWIM protocol).
---   Positive values mean remote clock are ahead of local, and vice
---   versa.
 -- @tfield string zone
+-- @tfield ?number clock_delta
+--   Estimated offset in seconds between this server and the observer.
 -- @table ServerInfo
 
 --- Get servers and replicasets lists.
@@ -85,7 +82,7 @@ local function get_topology()
         return nil, err
     end
 
-    local members = membership.members()
+    local members = swim.members()
     local topology_cfg = confapplier.get_readonly('topology')
     if topology_cfg == nil then
         topology_cfg = {
@@ -154,6 +151,7 @@ local function get_topology()
         local srv = {
             uri = uri,
             uuid = instance_uuid,
+            clock_delta = member and member.clock_delta and member.clock_delta * 1e-6,
             disabled = not topology.not_disabled(instance_uuid, server),
             electable = topology.electable(instance_uuid, server),
             zone = server.zone,
@@ -163,7 +161,6 @@ local function get_topology()
             message = nil,
             priority = nil,
             replicaset = replicasets[server.replicaset_uuid],
-            clock_delta = nil,
         }
         if replicaset_servers_tail[server.replicaset_uuid] == nil then
             replicaset_servers_tail[server.replicaset_uuid] = {}
@@ -175,7 +172,7 @@ local function get_topology()
 
         if not member or member.status == 'left' then
             srv.status = 'not found'
-            srv.message = 'Server uri is not in membership'
+            srv.message = 'Server URI is absent from SWIM'
         elseif member.payload.uuid ~= nil and member.payload.uuid ~= instance_uuid then
             srv.status = 'not found'
             srv.message = string.format('Alien uuid %q (%s)', member.payload.uuid, member.status)
@@ -197,12 +194,6 @@ local function get_topology()
         else
             srv.status = 'warning'
             srv.message = member.payload.state or 'UnknownState'
-        end
-
-        if member ~= nil and member.status == 'alive'
-        and member.clock_delta ~= nil
-        then
-            srv.clock_delta = member.clock_delta * 1e-6
         end
 
         if leaders_order[server.replicaset_uuid][1] == instance_uuid then
@@ -243,9 +234,9 @@ local function get_topology()
             table.insert(servers, {
                 uri = m.uri,
                 uuid = '',
+                clock_delta = m.clock_delta and m.clock_delta * 1e-6,
                 status = 'unconfigured',
                 message = m.payload.state or '',
-                clock_delta = m.clock_delta and (m.clock_delta * 1e-6),
                 alias = m.payload.alias,
             })
         end

@@ -2,7 +2,7 @@ local log = require('log')
 local fiber = require('fiber')
 local checks = require('checks')
 local errors = require('errors')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 
 local vars = require('cartridge.vars').new('cartridge.roles.coordinator')
 local utils = require('cartridge.utils')
@@ -14,7 +14,7 @@ local etcd2_client = require('cartridge.etcd2-client')
 local AppointmentError = errors.new_class('AppointmentError')
 local CoordinatorError = errors.new_class('CoordinatorError')
 
-vars:new('membership_notification', membership.subscribe())
+vars:new('swim_notification', swim.notification())
 vars:new('connect_fiber', nil)
 vars:new('topology_cfg', nil)
 vars:new('client', nil)
@@ -79,7 +79,7 @@ local function describe(uuid)
         local uri = srv.uri
         local alias
 
-        local member = membership.get_member(uri)
+        local member = swim.get_member(uri)
         if member ~= nil and member.payload ~= nil and member.payload.alias ~= nil then
             alias = member.payload.alias
         end
@@ -184,7 +184,8 @@ local function control_loop(session)
     while true do
         log.info('Making decisions')
 
-        ctx.members = membership.members()
+        local observed_at = fiber.clock()
+        ctx.members = swim.members()
 
         local updates = {}
 
@@ -244,8 +245,8 @@ local function control_loop(session)
         end
 
         assert(next_moment >= now)
-        log.info('Wait membership notifications')
-        vars.membership_notification:wait(next_moment - now)
+        log.info('Wait for SWIM notifications')
+        swim.wait_for_change(observed_at, next_moment - fiber.clock())
         fiber.testcancel()
     end
 end
@@ -444,7 +445,7 @@ local function apply_config(conf, _)
             vars.client.session:delete_replicasets(rs_expelled)
         end
     end
-    vars.membership_notification:broadcast()
+    vars.swim_notification:broadcast()
     return true
 end
 
@@ -503,7 +504,7 @@ local function appoint_leaders(leaders)
     end
 
     local ok, err = session:set_leaders(updates)
-    vars.membership_notification:broadcast()
+    vars.swim_notification:broadcast()
     if ok == nil then
         session:drop()
         return nil, AppointmentError:new(

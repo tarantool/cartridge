@@ -1,4 +1,4 @@
-local membership = require('membership')
+local swim = require('cartridge.swim')
 local checks = require('checks')
 local log = require('log')
 local fun = require('fun')
@@ -44,7 +44,7 @@ local function get_appointments(topology_cfg)
         local latest_term = 0
         for _, instance_uuid in ipairs(leaders) do
             local server = topology_cfg.servers[instance_uuid]
-            local member = membership.get_member(server.uri)
+            local member = swim.get_member(server.uri)
 
             if member ~= nil
             and member.payload.leader_uuid ~= nil
@@ -88,10 +88,11 @@ local function on_election_trigger()
         if leader.uuid ~= nil then
             vars.leader_uuid = leader.uuid
         end
-        membership.set_payload('leader_uuid', vars.leader_uuid)
+        swim.set_payload({leader_uuid = vars.leader_uuid or box.NULL, raft_term = election.term})
+    else
+        swim.set_payload({raft_term = election.term})
     end
     vars.cache.is_leader = vars.leader_uuid == vars.instance_uuid
-    membership.set_payload('raft_term', election.term)
 end
 
 _G.__cartridge_on_election_trigger = on_election_trigger
@@ -146,7 +147,7 @@ local function cfg()
         vars.raft_trigger = box.ctl.on_election(on_election_trigger)
     end
 
-    membership.set_payload('raft_term', box.info.election.term)
+    swim.set_payload({raft_term = box.info.election.term})
 
     return true
 end

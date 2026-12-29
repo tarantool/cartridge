@@ -32,6 +32,7 @@ describe('Probe server', () => {
     ////////////////////////////////////////////////////////////////////
     cy.visit('/admin/cluster/dashboard');
     cy.get('.meta-test__ProbeServerBtn').click();
+    cy.contains('.ProbeServerModal', 'Enter the advertised URI of a server to discover it through SWIM.');
     cy.get('.ProbeServerModal input[name="uri"]').should('be.focused');
     cy.focused().blur();
     cy.testElementScreenshots('ProbeServerModal', 'form.meta-test___ProbeServerModal');
@@ -41,11 +42,11 @@ describe('Probe server', () => {
       'placeholder',
       'Server URI, ' + 'e.g. localhost:3301'
     );
-    cy.get('.ProbeServerModal input[name="uri"]').type('unreachable').should('have.value', 'unreachable');
+    cy.get('.ProbeServerModal input[name="uri"]').type('127.0.0.1:9').should('have.value', '127.0.0.1:9');
 
     cy.get('.meta-test__ProbeServerSubmitBtn').click();
 
-    cy.get('.ProbeServerModal_error').contains('Probe "unreachable" failed: ping was not sent');
+    cy.get('.ProbeServerModal_error').contains('Probe "127.0.0.1:9" failed: no response');
     //check if X button  works correclty
     cy.get('.ProbeServerModal svg').click();
     cy.get('.ProbeServerModal').should('not.exist');
@@ -57,7 +58,7 @@ describe('Probe server', () => {
       .should('have.attr', 'placeholder', 'Server URI, e.g. localhost:3301');
     cy.get('.ProbeServerModal input[name="uri"]').type('{selectall}{backspace}').type(' ');
     cy.get('.ProbeServerModal input[name="uri"]').type('{enter}');
-    cy.get('.ProbeServerModal_error').contains('Probe " " failed: parse error');
+    cy.get('.ProbeServerModal_error').contains('Probe " " failed: expected a host and port');
 
     ////////////////////////////////////////////////////////////////////
     cy.log('Shows probings success message');

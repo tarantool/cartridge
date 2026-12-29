@@ -152,7 +152,7 @@ The clusterwide configuration should be updated.
     ..  code-block:: lua
 
         cartridge = require('cartridge')
-        members = require('membership').members()
+        members = require('cartridge.swim').members()
 
         edit_list = {}
         changelog = {}

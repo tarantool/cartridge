@@ -341,6 +341,8 @@ export type MutationApicluster = {|
   /** Edit an existing user */
   edit_user?: ?User,
   edit_vshard_options: VshardGroup,
+  /** Enable listed servers by uuid */
+  enable_servers?: ?Array<?Server>,
   /** Enable or disable automatic failover. Returns new state. (Deprecated since v2.0.2-2) */
   failover: $ElementType<Scalars, 'Boolean'>,
   /** Configure automatic failover. */
@@ -421,6 +423,7 @@ export type MutationApiclusterEdit_UserArgs = {|
 export type MutationApiclusterEdit_Vshard_OptionsArgs = {|
   collect_bucket_garbage_interval?: ?$ElementType<Scalars, 'Float'>,
   collect_lua_garbage?: ?$ElementType<Scalars, 'Boolean'>,
+  connection_fetch_schema?: ?$ElementType<Scalars, 'Boolean'>,
   name: $ElementType<Scalars, 'String'>,
   rebalancer_disbalance_threshold?: ?$ElementType<Scalars, 'Float'>,
   rebalancer_max_receiving?: ?$ElementType<Scalars, 'Int'>,
@@ -429,6 +432,12 @@ export type MutationApiclusterEdit_Vshard_OptionsArgs = {|
   sched_move_quota?: ?$ElementType<Scalars, 'Long'>,
   sched_ref_quota?: ?$ElementType<Scalars, 'Long'>,
   sync_timeout?: ?$ElementType<Scalars, 'Float'>,
+|};
+
+
+/** Cluster management */
+export type MutationApiclusterEnable_ServersArgs = {|
+  uuids?: ?Array<$ElementType<Scalars, 'String'>>,
 |};
 
 
@@ -568,11 +577,7 @@ export type Server = {|
   __typename?: 'Server',
   alias?: ?$ElementType<Scalars, 'String'>,
   boxinfo?: ?ServerInfo,
-  /**
-   * Difference between remote clock and the current one. Obtained from the
-   * membership module (SWIM protocol). Positive values mean remote clock are ahead
-   * of local, and vice versa. In seconds.
-   */
+  /** Estimated clock offset in seconds between this server and the observer. */
   clock_delta?: ?$ElementType<Scalars, 'Float'>,
   disabled?: ?$ElementType<Scalars, 'Boolean'>,
   /** Is allowed to elect this instance as leader */
@@ -602,6 +607,7 @@ export type ServerInfo = {|
   network: ServerInfoNetwork,
   replication: ServerInfoReplication,
   storage: ServerInfoStorage,
+  swim: ServerInfoSwim,
   /** List of vshard router parameters */
   vshard_router?: ?Array<?VshardRouter>,
   vshard_storage?: ?ServerInfoVshardStorage,
@@ -609,18 +615,18 @@ export type ServerInfo = {|
 
 export type ServerInfoCartridge = {|
   __typename?: 'ServerInfoCartridge',
+  /** DDL version */
+  ddl_version?: ?$ElementType<Scalars, 'String'>,
   /** Error details if instance is in failure state */
   error?: ?Error,
+  /** List of rocks and their versions */
+  rocks?: ?Array<?$ElementType<Scalars, 'String'>>,
   /** Current instance state */
   state: $ElementType<Scalars, 'String'>,
   /** Cartridge version */
   version: $ElementType<Scalars, 'String'>,
   /** VShard version */
-  vshard_version?: $ElementType<Scalars, 'String'>,
-  /** DDL version */
-  ddl_version?: $ElementType<Scalars, 'String'>,
-  /** Rocks Versions */
-  rocks?: ?Array<?$ElementType<Scalars, 'String'>>,
+  vshard_version?: ?$ElementType<Scalars, 'String'>,
 |};
 
 export type ServerInfoCrud = {|
@@ -678,22 +684,35 @@ export type ServerInfoGeneral = {|
   worker_pool_threads?: ?$ElementType<Scalars, 'Int'>,
 |};
 
+/** SWIM diagnostics under the legacy field name. */
 export type ServerInfoMembership = {|
   __typename?: 'ServerInfoMembership',
-  /** ACK message wait time */
+  /** Time to wait for a SWIM acknowledgement in seconds */
   ACK_TIMEOUT_SECONDS?: ?$ElementType<Scalars, 'Float'>,
-  /** Anti-entropy synchronization period */
+  /** Legacy anti-entropy period. Null for SWIM. */
   ANTI_ENTROPY_PERIOD_SECONDS?: ?$ElementType<Scalars, 'Float'>,
-  /** Number of members to ping a suspect indirectly */
+  /** Legacy indirect probe group count. Null for SWIM. */
   NUM_FAILURE_DETECTION_SUBGROUPS?: ?$ElementType<Scalars, 'Int'>,
-  /** Direct ping period */
+  /** Interval between SWIM protocol steps in seconds */
   PROTOCOL_PERIOD_SECONDS?: ?$ElementType<Scalars, 'Float'>,
-  /** Timeout to mark a suspect dead */
+  /** Legacy suspicion timeout. Null for SWIM. */
   SUSPECT_TIMEOUT_SECONDS?: ?$ElementType<Scalars, 'Float'>,
-  /** Value incremented every time the instance became a suspect, dead, or updates its payload */
+  /** Time to wait for a SWIM acknowledgement in seconds */
+  ack_timeout: $ElementType<Scalars, 'Float'>,
+  /** Incarnation generation assigned at startup */
+  generation: $ElementType<Scalars, 'Long'>,
+  /** Interval between SWIM protocol steps in seconds */
+  heartbeat_rate: $ElementType<Scalars, 'Float'>,
+  /** Legacy incarnation counter. Null for SWIM. */
   incarnation?: ?$ElementType<Scalars, 'Int'>,
-  /** Status of the instance */
+  /** SWIM status of the instance */
   status?: ?$ElementType<Scalars, 'String'>,
+  /** IPv4 endpoint used by SWIM */
+  uri: $ElementType<Scalars, 'String'>,
+  /** SWIM member identifier */
+  uuid: $ElementType<Scalars, 'String'>,
+  /** Version within the current incarnation generation */
+  version: $ElementType<Scalars, 'Long'>,
 |};
 
 export type ServerInfoNetwork = {|
@@ -786,6 +805,24 @@ export type ServerInfoStorage = {|
   wal_mode?: ?$ElementType<Scalars, 'String'>,
   /** Limit the pace at which replica submits new transactions to WAL */
   wal_queue_max_size?: ?$ElementType<Scalars, 'Long'>,
+|};
+
+export type ServerInfoSwim = {|
+  __typename?: 'ServerInfoSwim',
+  /** Time to wait for a SWIM acknowledgement in seconds */
+  ack_timeout: $ElementType<Scalars, 'Float'>,
+  /** Incarnation generation assigned at startup */
+  generation: $ElementType<Scalars, 'Long'>,
+  /** Interval between SWIM protocol steps in seconds */
+  heartbeat_rate: $ElementType<Scalars, 'Float'>,
+  /** SWIM status of the instance */
+  status: $ElementType<Scalars, 'String'>,
+  /** IPv4 endpoint used by SWIM */
+  uri: $ElementType<Scalars, 'String'>,
+  /** SWIM member identifier */
+  uuid: $ElementType<Scalars, 'String'>,
+  /** Version within the current incarnation generation */
+  version: $ElementType<Scalars, 'Long'>,
 |};
 
 export type ServerInfoVshardStorage = {|
@@ -920,6 +957,8 @@ export type VshardGroup = {|
   collect_bucket_garbage_interval?: ?$ElementType<Scalars, 'Float'>,
   /** If set to true, the Lua collectgarbage() function is called periodically */
   collect_lua_garbage?: ?$ElementType<Scalars, 'Boolean'>,
+  /** Connection "fetch_schema" option */
+  connection_fetch_schema: $ElementType<Scalars, 'Boolean'>,
   /** Group name */
   name: $ElementType<Scalars, 'String'>,
   /** A maximum bucket disbalance threshold, in percent */
@@ -1075,10 +1114,10 @@ export type ServerDetailsFieldsFragment = ({
       ...{ __typename?: 'ServerInfo' },
     ...{| cartridge: ({
         ...{ __typename?: 'ServerInfoCartridge' },
-      ...$Pick<ServerInfoCartridge, {| version: *, vshard_version?: *, ddl_version?: * , rocks?: * |}>
-    }), membership: ({
-        ...{ __typename?: 'ServerInfoMembership' },
-      ...$Pick<ServerInfoMembership, {| status?: *, incarnation?: *, PROTOCOL_PERIOD_SECONDS?: *, ACK_TIMEOUT_SECONDS?: *, ANTI_ENTROPY_PERIOD_SECONDS?: *, SUSPECT_TIMEOUT_SECONDS?: *, NUM_FAILURE_DETECTION_SUBGROUPS?: * |}>
+      ...$Pick<ServerInfoCartridge, {| version: *, vshard_version?: *, ddl_version?: *, rocks?: * |}>
+    }), swim: ({
+        ...{ __typename?: 'ServerInfoSwim' },
+      ...$Pick<ServerInfoSwim, {| status: *, uri: *, uuid: *, generation: *, version: *, heartbeat_rate: *, ack_timeout: * |}>
     }), vshard_router?: ?Array<?({
         ...{ __typename?: 'VshardRouter' },
       ...$Pick<VshardRouter, {| vshard_group?: *, buckets_unreachable?: *, buckets_available_ro?: *, buckets_unknown?: *, buckets_available_rw?: * |}>
@@ -1133,9 +1172,9 @@ export type InstanceDataQuery = ({
       ...{| cartridge: ({
           ...{ __typename?: 'ServerInfoCartridge' },
         ...$Pick<ServerInfoCartridge, {| version: *, vshard_version?: *, ddl_version?: *, rocks?: * |}>
-      }), membership: ({
-          ...{ __typename?: 'ServerInfoMembership' },
-        ...$Pick<ServerInfoMembership, {| status?: *, incarnation?: *, PROTOCOL_PERIOD_SECONDS?: *, ACK_TIMEOUT_SECONDS?: *, ANTI_ENTROPY_PERIOD_SECONDS?: *, SUSPECT_TIMEOUT_SECONDS?: *, NUM_FAILURE_DETECTION_SUBGROUPS?: * |}>
+      }), swim: ({
+          ...{ __typename?: 'ServerInfoSwim' },
+        ...$Pick<ServerInfoSwim, {| status: *, uri: *, uuid: *, generation: *, version: *, heartbeat_rate: *, ack_timeout: * |}>
       }), vshard_router?: ?Array<?({
           ...{ __typename?: 'VshardRouter' },
         ...$Pick<VshardRouter, {| vshard_group?: *, buckets_unreachable?: *, buckets_available_ro?: *, buckets_unknown?: *, buckets_available_rw?: * |}>
@@ -1166,7 +1205,7 @@ export type InstanceDataQuery = ({
         ...{ __typename?: '__Field' },
       ...$Pick<__Field, {| name: *, description?: * |}>
     })> |}
-  }), descriptionMembership?: ?({
+  }), descriptionSwim?: ?({
       ...{ __typename?: '__Type' },
     ...{| fields?: ?Array<({
         ...{ __typename?: '__Field' },
@@ -1239,9 +1278,9 @@ export type BoxInfoQuery = ({
       ...{| cartridge: ({
           ...{ __typename?: 'ServerInfoCartridge' },
         ...$Pick<ServerInfoCartridge, {| version: *, vshard_version?: *, ddl_version?: *, rocks?: * |}>
-      }), membership: ({
-          ...{ __typename?: 'ServerInfoMembership' },
-        ...$Pick<ServerInfoMembership, {| status?: *, incarnation?: *, PROTOCOL_PERIOD_SECONDS?: *, ACK_TIMEOUT_SECONDS?: *, ANTI_ENTROPY_PERIOD_SECONDS?: *, SUSPECT_TIMEOUT_SECONDS?: *, NUM_FAILURE_DETECTION_SUBGROUPS?: * |}>
+      }), swim: ({
+          ...{ __typename?: 'ServerInfoSwim' },
+        ...$Pick<ServerInfoSwim, {| status: *, uri: *, uuid: *, generation: *, version: *, heartbeat_rate: *, ack_timeout: * |}>
       }), vshard_router?: ?Array<?({
           ...{ __typename?: 'VshardRouter' },
         ...$Pick<VshardRouter, {| vshard_group?: *, buckets_unreachable?: *, buckets_available_ro?: *, buckets_unknown?: *, buckets_available_rw?: * |}>
@@ -1636,6 +1675,20 @@ export type GetFailoverParamsQuery = ({
         ...$Pick<FailoverStateProviderCfgTarantool, {| uri: *, password: * |}>
       }) |}
     }) |}
+  }) |}
+});
+
+export type GetStateProviderStatusQueryVariables = {};
+
+
+export type GetStateProviderStatusQuery = ({
+    ...{ __typename?: 'Query' },
+  ...{| cluster?: ?({
+      ...{ __typename?: 'Apicluster' },
+    ...{| failover_state_provider_status: Array<?({
+        ...{ __typename?: 'StateProviderStatus' },
+      ...$Pick<StateProviderStatus, {| uri: *, status: * |}>
+    })> |}
   }) |}
 });
 

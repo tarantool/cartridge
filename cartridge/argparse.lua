@@ -101,6 +101,9 @@ local cluster_opts = {
     rebalancer_mode = 'string', -- **string**
     upgrade_schema = 'boolean', -- **boolean**
     swim_broadcast = 'boolean', -- **boolean**
+    swim_heartbeat_rate = 'number',
+    swim_ack_timeout = 'number',
+    swim_probe_timeout = 'number',
     upload_prefix = 'string', -- **string**
     transport = 'string', -- **string**
     ssl_ciphers = 'string', -- **string**
@@ -116,7 +119,6 @@ local cluster_opts = {
     enable_synchro_mode = 'boolean', -- **boolean**
     disable_raft_on_small_clusters = 'boolean', -- **boolean**
     enable_failover_suppressing = 'boolean', -- **boolean**
-    set_cookie_hash_membership = 'boolean', -- **boolean**
     exclude_expelled_members = 'boolean', -- **boolean**
 
     twophase_netbox_call_timeout = 'number', -- **number**

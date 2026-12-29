@@ -66,10 +66,10 @@ g.test_patch_topology = function()
 
         local errors = require('errors')
         local cartridge = require('cartridge')
-        local membership = require('membership')
+        local swim = require('cartridge.swim')
 
-        errors.assert('ProbeError', membership.probe_uri(args.twin1.advertise_uri))
-        errors.assert('ProbeError', membership.probe_uri(args.twin2.advertise_uri))
+        errors.assert('ProbeError', swim.probe(args.twin1.advertise_uri))
+        errors.assert('ProbeError', swim.probe(args.twin2.advertise_uri))
 
         local topology, err = cartridge.admin_edit_topology({
             replicasets = {

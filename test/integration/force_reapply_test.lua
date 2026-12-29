@@ -158,27 +158,23 @@ function g.test_suggestions()
         force_reapply, {g.A3.instance_uuid}
     )
 
-    -- Speed up memebership payload dissemination
-    g.A1:call(
-        'package.loaded.membership.probe_uri',
-        {g.A3.advertise_uri}
-    )
-
-
-    t.assert_items_equals(
-        helpers.get_suggestions(g.A1).force_apply,
-        {{
-            uuid = g.A2.instance_uuid,
-            config_locked = true,
-            config_mismatch = true,
-            operation_error = false,
-        }, {
-            uuid = g.A3.instance_uuid,
-            config_locked = false,
-            config_mismatch = false,
-            operation_error = true,
-        }}
-    )
+    -- Wait for A1 to receive the new SWIM payload from each peer.
+    t.helpers.retrying({}, function()
+        t.assert_items_equals(
+            helpers.get_suggestions(g.A1).force_apply,
+            {{
+                uuid = g.A2.instance_uuid,
+                config_locked = true,
+                config_mismatch = true,
+                operation_error = false,
+            }, {
+                uuid = g.A3.instance_uuid,
+                config_locked = false,
+                config_mismatch = false,
+                operation_error = true,
+            }}
+        )
+    end)
 
     -- Go back where it was
     g.A3:eval([[

@@ -217,13 +217,12 @@ function g.test_confapplier_race()
             -- Monkeypatch validate_config to trigger failover
             myrole._validate_config_backup = myrole.validate_config
             myrole.validate_config = function()
-                local member = require('membership').get_member(uri)
-                require('membership.events').generate(
-                    member.uri,
-                    require('membership.options').DEAD,
-                    100, -- incarnation, spread false rumor only once
-                    member.payload
-                )
+                local fiber = require('fiber')
+                local restore = require('test.helper').report_unreachable_peer(uri)
+                fiber.create(function()
+                    fiber.sleep(0.1)
+                    restore()
+                end)
                 return true
             end
 
@@ -268,9 +267,9 @@ function g.test_leader_death()
                 require('fiber').sleep(0.2)
 
                  -- faint death
-                local membership = require('membership')
-                membership.leave()
-                membership.set_payload = function() end
+                local swim = require('cartridge.swim')
+                swim.quit()
+                swim.set_payload = function() end
 
                 error("Apply fails sometimes, who'd have thought?", 0)
             end
@@ -337,16 +336,17 @@ function g.test_blinking_slow()
         end)
     })
 
-    -- Simulate master death
-    g.slave:eval('loadstring(...)()', {
-        string.dump(function()
-            local events = require('membership.events')
-            local opts = require('membership.options')
-            events.generate('localhost:13301', opts.DEAD)
-        end),
-    })
+    -- Simulate master death until the slave takes over.
+    g.slave:exec(function(master_uri)
+        local restore = require('test.helper').report_unreachable_peer(master_uri)
+        rawset(_G, 'restore_swim_peer', restore)
+    end, {g.master.advertise_uri})
     local ok, err = pcall(t.helpers.retrying, {}, function()
         assert(is_master(g.slave) == true)
+    end)
+    g.slave:exec(function()
+        rawget(_G, 'restore_swim_peer')()
+        rawset(_G, 'restore_swim_peer', nil)
     end)
     t.xfail_if(not ok, 'Flaky test')
     t.assert(ok, err)
@@ -384,17 +384,12 @@ function g.test_blinking_fast()
         log.info('Fake set_state -> ConfiguringRoles')
         confapplier.set_state('ConfiguringRoles')
 
-        local opts = require('membership.options')
-        local events = require('membership.events')
-        local membership = require('membership')
-        local m = membership.get_member('localhost:13301')
-
-        -- 3. Produce an event, make failover fiber to wish state
-        log.info('Produce false rumor (master death)')
-        events.generate(m.uri, opts.DEAD, m.incarnation, m.payload)
+        -- 3. Deliver failure and recovery notifications during configuration
+        log.info('Report master unreachable')
+        local restore = require('test.helper').report_unreachable_peer('localhost:13301')
         fiber.sleep(0)
-        log.info('Produce false rumor (master resurrected)')
-        events.generate(m.uri, opts.ALIVE, m.incarnation+1, m.payload)
+        log.info('Report master reachable')
+        restore()
         fiber.sleep(0)
 
         log.info('Fake set_state -> RolesConfigured')
@@ -436,8 +431,6 @@ function g.test_fiber_cancel()
         string.dump(function()
             local log = require('log')
             local fiber = require('fiber')
-            local opts = require('membership.options')
-            local events = require('membership.events')
             local confapplier = require('cartridge.confapplier')
             local clusterwide_config = confapplier.get_active_config()
             local myrole = require('mymodule')
@@ -461,7 +454,7 @@ function g.test_fiber_cancel()
 
             -- 3. Produce an event, make failover fiber to wish state
             log.info('Produce false rumor')
-            events.generate('localhost:13301', opts.DEAD)
+            local restore = require('test.helper').report_unreachable_peer('localhost:13301')
             fiber.sleep(0)
 
             log.info('Fake set_state -> RolesConfigured')
@@ -471,6 +464,7 @@ function g.test_fiber_cancel()
             log.info('Reapply config')
             confapplier.validate_config(clusterwide_config)
             confapplier.apply_config(clusterwide_config)
+            restore()
         end)
     })
 
@@ -566,14 +560,14 @@ function g.test_orphan_connect_timeout()
             message = "ConnectingFullmesh",
         }, {
             uuid = g.slave.instance_uuid,
-            message = "",
+            message = "Server URI is absent from SWIM",
         }}
     )
     helpers.wish_state(g.master, 'ConnectingFullmesh')
 
-    local issues = helpers.list_cluster_issues(g.master)
-    table.sort(issues, function(a, b) return a.topic < b.topic end)
     t.helpers.retrying({}, function()
+        local issues = helpers.list_cluster_issues(g.master)
+        table.sort(issues, function(a, b) return a.topic < b.topic end)
         t.assert_equals(issues, {{
             level = 'critical',
             replicaset_uuid = helpers.uuid('a'),

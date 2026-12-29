@@ -38,14 +38,14 @@ g.before_all(function()
             return orig_roles_stop(...)
         end
 
-        -- Hook membership leave
-        local membership = require('membership')
-        local orig_membership_leave = membership.leave
-        membership.leave = function(...)
+        -- Hook SWIM shutdown
+        local swim = require('cartridge.swim')
+        local orig_swim_quit = swim.quit
+        swim.quit = function(...)
             -- Check if roles stop sequence has already completed
             rawset(_G, 'order_violation', not rawget(_G, 'roles_are_stopped'))
 
-            local res = orig_membership_leave(...)
+            local res = orig_swim_quit(...)
 
             -- Persist the verification result to a file
             local path = fio.pathjoin(box.cfg.memtx_dir, 'shutdown_order_status.txt')

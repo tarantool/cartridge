@@ -134,27 +134,27 @@ local function restore_switch_error(server)
     end)
 end
 
-local function inject_unhealthy_membership(server, target_uri)
+local function inject_unhealthy_swim_peer(server, target_uri)
     server:exec(function(target_uri)
-        local membership = require('membership')
-        rawset(_G, 'old_membership_get_member', membership.get_member)
-        rawset(membership, 'get_member', function(uri)
+        local swim = require('cartridge.swim')
+        rawset(_G, 'old_swim_get_member', swim.get_member)
+        rawset(swim, 'get_member', function(uri)
             if uri == target_uri then
                 return {status = 'dead'}
             end
 
-            return rawget(_G, 'old_membership_get_member')(uri)
+            return rawget(_G, 'old_swim_get_member')(uri)
         end)
     end, {target_uri})
 end
 
-local function restore_membership(server)
+local function restore_swim_peers(server)
     server:exec(function()
-        local membership = require('membership')
-        local old_get_member = rawget(_G, 'old_membership_get_member')
+        local swim = require('cartridge.swim')
+        local old_get_member = rawget(_G, 'old_swim_get_member')
         if old_get_member ~= nil then
-            rawset(membership, 'get_member', old_get_member)
-            rawset(_G, 'old_membership_get_member', nil)
+            rawset(swim, 'get_member', old_get_member)
+            rawset(_G, 'old_swim_get_member', nil)
         end
     end)
 end
@@ -593,7 +593,7 @@ end
 g.test_switch_to_manual_fails_for_unhealthy_instance = function()
     assert_cluster_is_off()
 
-    inject_unhealthy_membership(g.leader, g.replica_2.advertise_uri)
+    inject_unhealthy_swim_peer(g.leader, g.replica_2.advertise_uri)
 
     local ok, err = pcall(function()
         local switch_err = assert_switch_fails(
@@ -602,7 +602,7 @@ g.test_switch_to_manual_fails_for_unhealthy_instance = function()
         )
         t.assert_str_contains(switch_err, storage_3_uuid)
     end)
-    restore_membership(g.leader)
+    restore_swim_peers(g.leader)
     t.assert(ok, err)
 end
 

@@ -5,7 +5,7 @@
 local fiber = require('fiber')
 local checks = require('checks')
 local errors = require('errors')
-local membership = require('membership')
+local swim = require('cartridge.swim')
 
 local pool = require('cartridge.pool')
 local confapplier = require('cartridge.confapplier')
@@ -50,7 +50,7 @@ local function join_server(args)
     local topology_cfg = confapplier.get_readonly('topology')
     if topology_cfg == nil then
         -- Bootstrapping first instance from the web UI
-        local myself = membership.myself()
+        local myself = swim.self()
         if args.uri ~= myself.uri then
             return nil, EditTopologyError:new(
                 "Invalid attempt to call join_server()." ..
@@ -104,12 +104,12 @@ local function join_server(args)
     end
 
     local deadline = fiber.clock() + timeout
-    local cond = membership.subscribe()
+    local cond = swim.notification()
     local conn = nil
     while not conn and fiber.clock() < deadline do
         cond:wait(0.2)
 
-        local member = membership.get_member(args.uri)
+        local member = swim.get_member(args.uri)
         if (member ~= nil)
         and (member.status == 'alive')
         and (member.payload.uuid == args.instance_uuid)
@@ -122,7 +122,6 @@ local function join_server(args)
             })
         end
     end
-    membership.unsubscribe(cond)
 
     if conn then
         return true

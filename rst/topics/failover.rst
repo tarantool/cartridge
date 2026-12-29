@@ -451,8 +451,10 @@ These are clusterwide parameters:
 
 * ``mode``: "disabled" / "eventual" / "stateful" / "raft".
 * ``state_provider``: "tarantool" / "etcd".
-* ``failover_timeout`` -- time (in seconds) to mark ``suspect`` members
-  as ``dead`` and trigger failover (default: 20).
+* ``failover_timeout`` -- grace period in seconds after SWIM first suspects a
+  peer (default: 20). A peer that stops responding remains eligible as the
+  current leader during this period. Zero disables the grace period.
+  Graceful SWIM departures take effect immediately.
 * ``tarantool_params``: ``{uri = "...", password = "..."}``.
 * ``etcd2_params``: ``{endpoints = {...}, prefix = "/", lock_delay = 10, username = "", password = ""}``.
 * ``fencing_enabled``: ``true`` / ``false`` (default: false).

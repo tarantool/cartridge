@@ -13,6 +13,20 @@ Unreleased
 -------------------------------------------------------------------------------
 
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Changed
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+- Use Tarantool's built-in ``swim`` module for discovery and health checks.
+  Upgrade all instances together. The SWIM host must resolve to a local IPv4
+  address. Tune SWIM with ``swim_heartbeat_rate``, ``swim_ack_timeout`` and
+  ``swim_probe_timeout``. Startup discovery uses UDP broadcast on the local network.
+  The cluster failover grace period is independent of the SWIM ACK timeout.
+- GraphQL exposes native SWIM diagnostics in ``boxinfo.swim`` and
+  ``boxinfo.membership``. Legacy fields without a SWIM equivalent return
+  ``null``. Cartridge measures clock offsets through SWIM payloads for
+  ``servers.clock_delta`` and cluster clock skew warnings.
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Fixed
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
