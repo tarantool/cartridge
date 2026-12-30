@@ -1,5 +1,7 @@
 local gql_types = require('graphql.types')
+local pool = require('cartridge.pool')
 local lua_api_boxinfo = require('cartridge.lua-api.boxinfo')
+local confapplier = require('cartridge.confapplier')
 
 local gql_type_error = gql_types.object({
     name = 'Error',
@@ -463,8 +465,40 @@ local boxinfo_schema = {
         }
     }),
     arguments = {},
-    resolve = function(root, _)
-        return lua_api_boxinfo.get_info(root.uri), nil
+    resolve = function(root, _, info)
+        local cache = info.context.request_cache
+        cache.servers_boxinfo = cache.servers_boxinfo or {}
+        cache.servers_boxinfo_attempted = cache.servers_boxinfo_attempted or {}
+
+        if not cache.servers_boxinfo_attempted[root.uri] then
+            local self_uri = confapplier.get_advertise_uri()
+            local scope = cache.boxinfo_scope or {[root.uri] = true}
+            local missing = {}
+
+            for uri in pairs(scope) do
+                if not cache.servers_boxinfo_attempted[uri] then
+                    cache.servers_boxinfo_attempted[uri] = true
+                    if uri == self_uri then
+                        cache.servers_boxinfo[uri] = lua_api_boxinfo.get_info(nil)
+                    else
+                        table.insert(missing, uri)
+                    end
+                end
+            end
+
+            if #missing == 1 then
+                cache.servers_boxinfo[missing[1]] = lua_api_boxinfo.get_info(missing[1])
+            elseif #missing > 1 then
+                local info_map = pool.map_call(
+                    '_G.__cluster_admin_get_info', nil, {uri_list = missing, timeout = 1}
+                )
+                for _, uri in ipairs(missing) do
+                    cache.servers_boxinfo[uri] = info_map[uri]
+                end
+            end
+        end
+
+        return cache.servers_boxinfo[root.uri]
     end,
 }
 
